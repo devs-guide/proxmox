@@ -736,7 +736,7 @@ zfs.vdev.minimum.width() {
 
 zfs.config.validate.topology.args() {
   local pool="$1" vdev_type="$2" vdev_count="$3" per_vdev="$4" selected_count="$5" minimum
-  [[ "${pool}" =~ ^[A-Za-z][A-Za-z0-9_.:-]*$ ]] || zfs.die "Invalid ZFS pool name: ${pool}"
+  [[ "${pool}" =~ ^[A-Za-z0-9][A-Za-z0-9_.:-]*$ ]] || zfs.die "Invalid ZFS pool name: ${pool}"
   if [[ "${vdev_type}" == stripe ]]; then
     [[ -z "${vdev_count}" && -z "${per_vdev}" ]] || zfs.die "Stripe infers one top-level vdev per selected disk; do not use --vdev-count or --drives-per-vdev"
     ((selected_count >= 2)) || zfs.die "Stripe requires at least two selected disks"
@@ -1225,7 +1225,7 @@ zfs.config.build() {
   mountpoint="${mountpoint:-/media/${dataset}}"
   [[ "${dataset}" == "${pool}/"* ]] || zfs.die "Dataset must be a child of pool ${pool}"
   [[ "${mountpoint}" == /* && "${mountpoint}" != "/" ]] || zfs.die "Mountpoint must be an absolute non-root path"
-  [[ "${pool}" =~ ^[A-Za-z][A-Za-z0-9_.:-]*$ ]] || zfs.die "Invalid ZFS pool name: ${pool}"
+  [[ "${pool}" =~ ^[A-Za-z0-9][A-Za-z0-9_.:-]*$ ]] || zfs.die "Invalid ZFS pool name: ${pool}"
   zfs.config.safe.output "${output}"
 
   if [[ -e "${output}" ]]; then
@@ -1536,7 +1536,7 @@ zfs.config.validate.structure() {
     def allowed_vdev: . == "disk" or . == "mirror" or . == "raidz1" or . == "raidz2" or . == "raidz3";
     def minimum_width($type): if $type=="disk" then 1 elif $type=="mirror" then 2 elif $type=="raidz1" then 3 elif $type=="raidz2" then 4 elif $type=="raidz3" then 5 else 999999 end;
     (.schema_version == 1 or .schema_version == 2) and
-    (.pool.name | type == "string" and test("^[A-Za-z][A-Za-z0-9_.:-]*$")) and
+    (.pool.name | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9_.:-]*$")) and
     (.pool.allow_signature_wipe | type == "boolean") and
     (.pool.properties|keys|sort) == ["ashift","autotrim"] and
     (.pool.properties.ashift | type=="number" and floor==. and .>=9 and .<=16) and

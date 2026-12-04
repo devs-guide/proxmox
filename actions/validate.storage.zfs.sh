@@ -760,6 +760,16 @@ mkdir -p "${TMP}/explicit-config"
 jq -e '([.vdevs[].devices[].expected_serial])==["SER1","SER2","SER3","SER4"]' \
   "${TMP}/explicit-config/zpool.config" >/dev/null || fail "explicit device selection"
 
+mkdir -p "${TMP}/numeric-pool-config"
+(
+  cd "${TMP}/numeric-pool-config"
+  "${CONFIG_RUNNER}" --inventory-file "${TMP}/inventory.json" --type sas --non-interactive \
+    --pool 24BAY --vdev-type stripe --matching-drives-only --match-size-bytes 6000000000000 \
+    --match-members '[1,2]' --workload-profile mix --device-order slot --mountpoint /media/24BAY >/dev/null
+)
+jq -e '.pool.name=="24BAY" and .datasets[0].name=="24BAY/archive" and .datasets[0].mountpoint=="/media/24BAY"' \
+  "${TMP}/numeric-pool-config/zpool.config" >/dev/null || fail "numeric-leading pool name"
+
 expect_failure bash -c 'cd "$1" && "$2" --inventory-file "$3" --type sas --all-matches --non-interactive --vdev-type raidz2 --vdev-count 2 --drives-per-vdev 4' \
   _ "${TMP}" "${CONFIG_RUNNER}" "${TMP}/inventory.json"
 ok "transport, media, size, avoidance, exact-device, and excess-match filters"
