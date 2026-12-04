@@ -42,8 +42,12 @@ case "${1:-}" in
     count="$(jq '.vdevs|length' "${config}")"
     for ((index=0; index<count; index++)); do
       type="$(jq -r --argjson index "${index}" '.vdevs[$index].type' "${config}")"
-      printf '          %s-%s ONLINE\n' "${type}" "${index}"
-      jq -r --argjson index "${index}" '.vdevs[$index].devices[].path | "            \(.) ONLINE"' "${config}"
+      if [[ "${type}" == disk ]]; then
+        jq -r --argjson index "${index}" '.vdevs[$index].devices[0].path | "          \(.)-part1 ONLINE"' "${config}"
+      else
+        printf '          %s-%s ONLINE\n' "${type}" "${index}"
+        jq -r --argjson index "${index}" '.vdevs[$index].devices[].path | "            \(.) ONLINE"' "${config}"
+      fi
     done
     ;;
   get)
@@ -273,6 +277,26 @@ enclosure_slot="$(PROXMOX_ZFS_SYS_ENCLOSURE_ROOT="${TMP}/sys-enclosure" bash -c 
 ' _ "${HELPER}")"
 [[ "${enclosure_slot}" == $'enclosure:enclosure0\t7' ]] || fail "native sysfs enclosure slot discovery"
 ok "slot order is numeric, explicit selection is authoritative, and ambiguous layouts do not fall back silently"
+
+mkdir -p "${TMP}/boot-bin" "${TMP}/boot-dev"
+: > "${TMP}/boot-dev/root-a"
+: > "${TMP}/boot-dev/root-b"
+: > "${TMP}/boot-dev/data"
+cat > "${TMP}/boot-bin/findmnt" <<'EOF'
+#!/usr/bin/env bash
+[[ "${*: -1}" == / ]] && printf '%s\n' /dev/mapper/pve-root
+EOF
+cat > "${TMP}/boot-bin/lsblk" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' /dev/mapper/pve-root '${TMP}/boot-dev/root-a' '${TMP}/boot-dev/root-b'
+EOF
+chmod 0755 "${TMP}/boot-bin/findmnt" "${TMP}/boot-bin/lsblk"
+PATH="${TMP}/boot-bin:${PATH}" bash -c 'source "$1"; zfs.device.is.os_backing "$2"' _ "${HELPER}" "${TMP}/boot-dev/root-a" || fail "first boot ancestor was not excluded"
+PATH="${TMP}/boot-bin:${PATH}" bash -c 'source "$1"; zfs.device.is.os_backing "$2"' _ "${HELPER}" "${TMP}/boot-dev/root-b" || fail "second boot ancestor was not excluded"
+if PATH="${TMP}/boot-bin:${PATH}" bash -c 'source "$1"; zfs.device.is.os_backing "$2"' _ "${HELPER}" "${TMP}/boot-dev/data"; then
+  fail "unrelated data disk was classified as boot backing"
+fi
+ok "all physical ancestors of a multi-parent root are excluded from selection"
 
 jq '.disks=.disks[0:4]' "${TMP}/inventory.json" > "${TMP}/four-sas.json"
 
@@ -566,6 +590,123 @@ grep -Fq 'create -o ashift=12' "${TMP}/commands.log" || fail "apply did not exec
 grep -Fq 'create -o mountpoint=' "${TMP}/commands.log" || fail "apply did not execute reviewed dataset creation"
 ok "apply persists regular accepted inputs and reaches post-create verification"
 
+for count in 2 5 9; do
+  fixture="${TMP}/stripe-${count}.json"
+  directory="${TMP}/stripe-${count}"
+  mkdir -p "${directory}"
+  jq --argjson count "${count}" '.disks=.disks[0:$count]' "${TMP}/inventory.json" > "${fixture}"
+  (
+    cd "${directory}"
+    "${CONFIG_RUNNER}" --inventory-file "${fixture}" --vdev-type stripe \
+      --matching-drives-only --match-size-bytes 6000000000000 --match-members all \
+      --workload-profile mix --device-order slot --non-interactive --mountpoint "${TMP}/mount" >/dev/null
+  )
+  generated="${directory}/zpool.config"
+  "${RUNNER}" validate-config --config "${generated}" >/dev/null
+  jq -e --argjson count "${count}" '
+    .schema_version==2 and .topology.layout=="stripe" and .topology.redundancy=="none" and
+    .selection.matching.grade=="green" and .selection.matching.selected_count==$count and
+    (.vdevs|length)==$count and all(.vdevs[];.type=="disk" and (.devices|length)==1) and
+    .datasets[0].profile=="mix" and .datasets[0].properties.recordsize=="128K"
+  ' "${generated}" >/dev/null || fail "general stripe topology count ${count}"
+done
+ok "stripe width is inferred from arbitrary selected drive counts"
+
+mkdir -p "${TMP}/stripe-subset"
+(
+  cd "${TMP}/stripe-subset"
+  "${CONFIG_RUNNER}" --inventory-file "${TMP}/stripe-5.json" --vdev-type stripe \
+    --matching-drives-only --match-size-bytes 6000000000000 --match-members '[1,3,5]' \
+    --workload-profile fast --device-order slot --non-interactive --mountpoint "${TMP}/mount" >/dev/null
+)
+STRIPE_CONFIG="${TMP}/stripe-subset/zpool.config"
+jq -e '
+  (.vdevs|length)==3 and [.vdevs[].devices[0].expected_serial]==["SER1","SER3","SER5"] and
+  .datasets[0].profile=="fast" and
+  .datasets[0].properties=={canmount:"on",dedup:"off",logbias:"throughput",recordsize:"1M",sync:"standard"}
+' "${STRIPE_CONFIG}" >/dev/null || fail "stripe subset selection"
+expect_failure bash -c 'source "$1"; zfs.match.members.select "$2" "[1,1]"' _ "${HELPER}" "$(jq -c '.disks[0:5]|[to_entries[]|.value+{match_index:(.key+1)}]' "${TMP}/inventory.json")"
+expect_failure bash -c 'source "$1"; zfs.match.members.select "$2" "[0,2]"' _ "${HELPER}" "$(jq -c '.disks[0:5]|[to_entries[]|.value+{match_index:(.key+1)}]' "${TMP}/inventory.json")"
+expect_failure bash -c 'source "$1"; zfs.match.members.select "$2" "[1]"' _ "${HELPER}" "$(jq -c '.disks[0:5]|[to_entries[]|.value+{match_index:(.key+1)}]' "${TMP}/inventory.json")"
+expect_failure bash -c 'cd "$1" && "$2" --inventory-file "$3" --vdev-type stripe --vdev-count 1 --matching-drives-only --match-size-bytes 6000000000000 --match-members all --workload-profile fast --device-order slot --non-interactive' \
+  _ "${TMP}" "${CONFIG_RUNNER}" "${TMP}/stripe-2.json"
+expect_failure bash -c 'cd "$1" && "$2" --inventory-file "$3" --vdev-type raid0 --match-size-bytes 6000000000000 --match-members all --workload-profile fast --device-order slot --non-interactive' \
+  _ "${TMP}" "${CONFIG_RUNNER}" "${TMP}/stripe-2.json"
+ok "stripe member lists select stable indexed subsets and reject invalid lists"
+
+green_grade="$(bash -c 'source "$1"; zfs.match.grade "$2"' _ "${HELPER}" "$(jq -c '.disks[0:3]' "${TMP}/inventory.json")")"
+yellow_grade="$(bash -c 'source "$1"; zfs.match.grade "$2"' _ "${HELPER}" "$(jq -c '.disks[0:3]|.[1].model="OTHER"' "${TMP}/inventory.json")")"
+red_grade="$(bash -c 'source "$1"; zfs.match.grade "$2"' _ "${HELPER}" "$(jq -c '.disks[0:3]|.[1].model="OTHER"|.[2].model="THIRD"|.[1].transport="sata"|.[2].transport="nvme"' "${TMP}/inventory.json")")"
+jq -e '.grade=="green" and .score==3' <<< "${green_grade}" >/dev/null || fail "green stripe grade"
+jq -e '.grade=="yellow" and .score==2' <<< "${yellow_grade}" >/dev/null || fail "yellow stripe grade"
+jq -e '.grade=="red" and .score==1' <<< "${red_grade}" >/dev/null || fail "red stripe grade"
+ok "stripe cohorts receive deterministic green, yellow, and red grades"
+
+for spec in 'fast:1M:throughput' 'small:64K:latency' 'mix:128K:latency' 'large:1M:latency'; do
+  IFS=: read -r profile recordsize logbias <<< "${spec}"
+  directory="${TMP}/stripe-profile-${profile}"
+  mkdir -p "${directory}"
+  (
+    cd "${directory}"
+    "${CONFIG_RUNNER}" --inventory-file "${TMP}/stripe-2.json" --vdev-type stripe \
+      --matching-drives-only --match-size-bytes 6000000000000 --match-members all \
+      --workload-profile "${profile}" --device-order slot --non-interactive --mountpoint "${TMP}/mount" >/dev/null
+  )
+  jq -e --arg profile "${profile}" --arg recordsize "${recordsize}" --arg logbias "${logbias}" '
+    .datasets[0].profile==$profile and .datasets[0].properties.recordsize==$recordsize and
+    .datasets[0].properties.logbias==$logbias and .datasets[0].properties.sync=="standard" and .datasets[0].properties.dedup=="off"
+  ' "${directory}/zpool.config" >/dev/null || fail "stripe workload profile ${profile}"
+done
+expect_failure bash -c 'cd "$1" && "$2" --inventory-file "$3" --vdev-type stripe --matching-drives-only --match-size-bytes 6000000000000 --match-members all --workload-profile ingest --device-order slot --non-interactive' \
+  _ "${TMP}" "${CONFIG_RUNNER}" "${TMP}/stripe-2.json"
+ok "fast, small, mix, and large profiles are explicit and safety preserving"
+
+export PROXMOX_ZFS_INVENTORY_FIXTURE="${TMP}/stripe-5.json"
+export ZFS_TEST_CONFIG="${STRIPE_CONFIG}"
+"${RUNNER}" plan --config "${STRIPE_CONFIG}" --plan-file "${TMP}/stripe.plan" >/dev/null
+STRIPE_PLAN="${TMP}/stripe.plan"
+STRIPE_PLAN_ID="$(jq -r .plan_id "${STRIPE_PLAN}")"
+jq -e '
+  .configuration.topology.layout=="stripe" and
+  ([.commands.zpool_create[]|select(.=="stripe" or .=="raid0" or .=="disk")]|length)==0 and
+  ([.commands.zpool_create[]|select(startswith("/dev/disk/by-id/"))]|length)==3 and
+  (.commands.zpool_create|index("-f")|not) and .capacity.raw_bytes==18000000000000
+' "${STRIPE_PLAN}" >/dev/null || fail "stripe command plan"
+expect_failure "${RUNNER}" apply --plan-file "${STRIPE_PLAN}" --plan-id "${STRIPE_PLAN_ID}" --mode create --yes
+expect_failure "${RUNNER}" apply --plan-file "${STRIPE_PLAN}" --plan-id "${STRIPE_PLAN_ID}" --mode create \
+  --confirm-stripe-risk RED-MATCH-NO-REDUNDANCY --confirm-stripe-create zfspool
+"${RUNNER}" apply --plan-file "${STRIPE_PLAN}" --plan-id "${STRIPE_PLAN_ID}" --mode create \
+  --confirm-stripe-risk NO-REDUNDANCY --confirm-stripe-create zfspool >/dev/null
+ok "stripe planning emits bare top-level devices and apply enforces two exact acknowledgements"
+
+jq '
+  .disks=.disks[0:3] |
+  .disks[0].model="MODEL-A" | .disks[0].transport="sas" |
+  .disks[1].model="MODEL-B" | .disks[1].transport="sata" |
+  .disks[2].model="MODEL-C" | .disks[2].transport="nvme"
+' "${TMP}/inventory.json" > "${TMP}/stripe-red.json"
+mkdir -p "${TMP}/stripe-red"
+(
+  cd "${TMP}/stripe-red"
+  "${CONFIG_RUNNER}" --inventory-file "${TMP}/stripe-red.json" --pool redpool --vdev-type stripe \
+    --matching-drives-only --match-size-bytes 6000000000000 --match-members all \
+    --workload-profile mix --device-order slot --non-interactive --mountpoint "${TMP}/mount" >/dev/null
+)
+RED_CONFIG="${TMP}/stripe-red/zpool.config"
+jq -e '.selection.matching.grade=="red" and (.topology.advisories|index("red-match")!=null)' "${RED_CONFIG}" >/dev/null || fail "red stripe configuration"
+export PROXMOX_ZFS_INVENTORY_FIXTURE="${TMP}/stripe-red.json"
+export ZFS_TEST_CONFIG="${RED_CONFIG}"
+"${RUNNER}" plan --config "${RED_CONFIG}" --plan-file "${TMP}/stripe-red.plan" >/dev/null
+RED_PLAN_ID="$(jq -r .plan_id "${TMP}/stripe-red.plan")"
+expect_failure "${RUNNER}" apply --plan-file "${TMP}/stripe-red.plan" --plan-id "${RED_PLAN_ID}" --mode create \
+  --confirm-stripe-risk NO-REDUNDANCY --confirm-stripe-create redpool
+"${RUNNER}" apply --plan-file "${TMP}/stripe-red.plan" --plan-id "${RED_PLAN_ID}" --mode create \
+  --confirm-stripe-risk RED-MATCH-NO-REDUNDANCY --confirm-stripe-create redpool >/dev/null
+ok "red stripe plans require the harsher mixed-drive acknowledgement"
+
+export PROXMOX_ZFS_INVENTORY_FIXTURE="${TMP}/four-sas.json"
+export ZFS_TEST_CONFIG="${CONFIG}"
+
 for spec in 'mirror:6:3:2' 'raidz1:3:1:3' 'raidz3:5:1:5' 'raidz2:8:2:4'; do
   IFS=: read -r type count vdevs width <<< "${spec}"
   fixture="${TMP}/${type}-${count}.json"
@@ -683,6 +824,10 @@ grep -Fq 'y/n/all/none' <("${CONFIG_RUNNER}" --help) || fail "help omits prompt 
 grep -Fq -- '--review-format FORMAT' <("${CONFIG_RUNNER}" --help) || fail "help omits review format"
 grep -Fq -- '--device-order MODE' <("${CONFIG_RUNNER}" --help) || fail "help omits device ordering policy"
 grep -Fq -- 'default: zfspool' <("${CONFIG_RUNNER}" --help) || fail "help omits storage-specific pool default"
+grep -Fq -- '--matching-drives-only' <("${CONFIG_RUNNER}" --help) || fail "help omits matching-drive mode"
+grep -Fq -- '--match-members SPEC' <("${CONFIG_RUNNER}" --help) || fail "help omits matching member policy"
+grep -Fq -- '--workload-profile PROFILE' <("${CONFIG_RUNNER}" --help) || fail "help omits workload profiles"
+grep -Fq -- '--confirm-stripe-risk TOKEN' <("${RUNNER}" --help) || fail "help omits stripe risk acknowledgement"
 ok "public help and implementation remain generic and local"
 
 printf '[validate.storage.zfs] all contracts passed\n'

@@ -136,6 +136,14 @@ and mountpoint `/media/zfspool/archive`; Samba and LXC remain later consumers
 of that dataset rather than part of its name. Interactive disk review is
 pretty-printed JSON by default.
 
+The published feature candidate also supports a generalized nonredundant ZFS
+`stripe`. It groups
+eligible whole disks by exact bytes, transport, and normalized model; lets the
+operator choose all members or a subset such as `[1,5,7]`; and requires one of
+the `fast`, `small`, `mix`, or `large` workload profiles. Loss of any selected
+stripe member loses the pool. This extension has no release tag; use the
+published feature SHA and URL verification in the human acceptance procedure.
+
 ```bash
 mkdir -p ./zfs-setup
 cd ./zfs-setup

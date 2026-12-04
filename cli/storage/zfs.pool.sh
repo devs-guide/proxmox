@@ -61,6 +61,23 @@ zfs.health.policy.validate() {
   esac
 }
 
+zfs.workload.profile.validate() {
+  case "$1" in
+    fast|small|mix|large) ;;
+    *) zfs.die "Workload profile must be fast, small, mix, or large" ;;
+  esac
+}
+
+zfs.workload.profile.properties() {
+  case "$1" in
+    fast)  printf '%s\n' '{"canmount":"on","dedup":"off","logbias":"throughput","recordsize":"1M","sync":"standard"}' ;;
+    small) printf '%s\n' '{"canmount":"on","dedup":"off","logbias":"latency","recordsize":"64K","sync":"standard"}' ;;
+    mix)   printf '%s\n' '{"canmount":"on","dedup":"off","logbias":"latency","recordsize":"128K","sync":"standard"}' ;;
+    large) printf '%s\n' '{"canmount":"on","dedup":"off","logbias":"latency","recordsize":"1M","sync":"standard"}' ;;
+    *) zfs.workload.profile.validate "$1" ;;
+  esac
+}
+
 zfs.health.smart.normalize() {
   local smart_json="$1" health=""
   [[ -n "${smart_json}" ]] || smart_json='{}'
@@ -302,12 +319,18 @@ zfs.resolve.stable.path() {
 }
 
 zfs.device.is.os_backing() {
-  local device="$1" root_source="" root_parent="" device_real=""
-  root_source="$(findmnt -rn -o SOURCE / 2>/dev/null || true)"
-  [[ -n "${root_source}" ]] || return 1
-  root_parent="$(lsblk -spno NAME "${root_source}" 2>/dev/null | tail -n 1 || true)"
+  local device="$1" source="" ancestor="" device_real="" target
   device_real="$(readlink -f "${device}" 2>/dev/null || true)"
-  [[ -n "${root_parent}" && "${device_real}" == "$(readlink -f "${root_parent}" 2>/dev/null || true)" ]]
+  [[ -n "${device_real}" ]] || return 1
+  for target in / /boot /boot/efi; do
+    source="$(findmnt -rn -o SOURCE "${target}" 2>/dev/null || true)"
+    [[ -n "${source}" ]] || continue
+    while IFS= read -r ancestor; do
+      [[ -n "${ancestor}" ]] || continue
+      [[ "${device_real}" == "$(readlink -f "${ancestor}" 2>/dev/null || true)" ]] && return 0
+    done < <(lsblk -spno NAME "${source}" 2>/dev/null || true)
+  done
+  return 1
 }
 
 zfs.device.has.swap() {
@@ -588,9 +611,13 @@ Discovers local disks, confirms selections, and writes an editable zpool.config.
 
 Options:
   --pool NAME                         Pool name (default: zfspool)
-  --vdev-type TYPE                   mirror, raidz1, raidz2, or raidz3
+  --vdev-type TYPE                   stripe, mirror, raidz1, raidz2, or raidz3
   --vdev-count NUMBER                Number of equal-width data vdevs
   --drives-per-vdev NUMBER           Devices in each data vdev
+  --matching-drives-only             Review exact-size matching cohorts
+  --match-size-bytes BYTES           Exact capacity filter for matching mode
+  --match-members SPEC               all or a one-based list such as [1,5,7]
+  --workload-profile PROFILE         fast, small, mix, or large (required for stripe)
   --type TYPE                        sas, sata, scsi, nvme, usb, or any
   --media TYPE                       hdd, ssd, or any
   --size SIZE                        Exact-unit filter, e.g. 6TB or 5.5TiB
@@ -616,9 +643,12 @@ Options:
   --install-deps                     Explicitly install required Debian packages
   -h, --help                         Show this help
 
-Interactive selection asks y/n/all/none for each eligible candidate. The size
-filter is stored as explicit byte bounds; each disk's expected_size_bytes,
-WWN, serial, transport, slot evidence, and sector sizes remain authoritative.
+Stripe is the ZFS equivalent of a RAID0-like nonredundant pool: every selected
+disk is a single top-level vdev and loss of any member loses the pool. Matching
+mode groups exact byte sizes, then grades transport/model uniformity. General
+selection asks y/n/all/none for each eligible candidate. Each disk's stable
+identity, exact size, transport, slot evidence, and sector sizes remain
+authoritative.
 EOF
 }
 
@@ -695,6 +725,7 @@ zfs.serial.selection.read() {
 
 zfs.vdev.minimum.width() {
   case "$1" in
+    disk) printf '1\n' ;;
     mirror) printf '2\n' ;;
     raidz1) printf '3\n' ;;
     raidz2) printf '4\n' ;;
@@ -706,12 +737,136 @@ zfs.vdev.minimum.width() {
 zfs.config.validate.topology.args() {
   local pool="$1" vdev_type="$2" vdev_count="$3" per_vdev="$4" selected_count="$5" minimum
   [[ "${pool}" =~ ^[A-Za-z][A-Za-z0-9_.:-]*$ ]] || zfs.die "Invalid ZFS pool name: ${pool}"
+  if [[ "${vdev_type}" == stripe ]]; then
+    [[ -z "${vdev_count}" && -z "${per_vdev}" ]] || zfs.die "Stripe infers one top-level vdev per selected disk; do not use --vdev-count or --drives-per-vdev"
+    ((selected_count >= 2)) || zfs.die "Stripe requires at least two selected disks"
+    return
+  fi
   minimum="$(zfs.vdev.minimum.width "${vdev_type}" 2>/dev/null || true)"
   [[ -n "${minimum}" ]] || zfs.die "Unsupported data vdev type: ${vdev_type}"
   [[ "${vdev_count}" =~ ^[1-9][0-9]*$ ]] || zfs.die "Vdev count must be a positive integer"
   [[ "${per_vdev}" =~ ^[1-9][0-9]*$ ]] || zfs.die "Drives per vdev must be a positive integer"
   ((per_vdev >= minimum)) || zfs.die "${vdev_type} requires at least ${minimum} devices per vdev"
   ((vdev_count * per_vdev == selected_count)) || zfs.die "Selected ${selected_count} devices, but topology requires $((vdev_count * per_vdev))"
+}
+
+zfs.match.grade() {
+  local selected="$1"
+  jq -n -c --argjson devices "${selected}" '
+    def norm_model: (. // "") | ascii_downcase | gsub("[[:space:]]+"; " ") | gsub("^[[:space:]]+|[[:space:]]+$"; "");
+    ($devices | map(.size_bytes) | unique) as $sizes |
+    ($devices | map((.transport // "")|ascii_downcase) | unique) as $transports |
+    ($devices | map(.model|norm_model) | unique) as $models |
+    (($sizes|length)==1) as $size_match |
+    (($transports|length)==1 and ($transports[0]|length)>0) as $transport_match |
+    (($models|length)==1 and ($models[0]|length)>0) as $model_match |
+    (($size_match|if . then 1 else 0 end)+($transport_match|if . then 1 else 0 end)+($model_match|if . then 1 else 0 end)) as $score |
+    {
+      grade:(if $score==3 then "green" elif $score==2 then "yellow" elif $score==1 then "red" else "invalid" end),
+      score:$score,
+      dimensions:{size:$size_match,transport:$transport_match,model:$model_match},
+      exact_size_bytes:(if $size_match then $sizes[0] else null end),
+      transport:(if $transport_match then $transports[0] else null end),
+      normalized_model:(if $model_match then $models[0] else null end),
+      selected_count:($devices|length)
+    }'
+}
+
+zfs.match.fingerprint() {
+  local selected="$1" temporary
+  temporary="$(mktemp)"
+  jq -n -S --argjson devices "${selected}" '[ $devices[] | {stable_path,size_bytes,transport,model:((.model // "")|ascii_downcase|gsub("[[:space:]]+";" ")|gsub("^[[:space:]]+|[[:space:]]+$";""))} ] | sort_by(.stable_path)' > "${temporary}"
+  zfs.sha256 "${temporary}"
+  rm -f "${temporary}"
+}
+
+zfs.match.groups() {
+  local inventory="$1" candidates="$2"
+  jq -n -S --argjson inventory "${inventory}" --argjson candidates "${candidates}" '
+    def norm_model: (. // "") | ascii_downcase | gsub("[[:space:]]+"; " ") | gsub("^[[:space:]]+|[[:space:]]+$"; "");
+    def ordered($members): $members|sort_by(.stable_path,.kernel);
+    def describe($members):
+      ordered($members) as $m |
+      ($m|map(.size_bytes)|unique) as $sizes |
+      ($m|map((.transport // "")|ascii_downcase)|unique) as $transports |
+      ($m|map(.model|norm_model)|unique) as $models |
+      (($sizes|length)==1) as $sm |
+      (($transports|length)==1 and ($transports[0]|length)>0) as $tm |
+      (($models|length)==1 and ($models[0]|length)>0) as $mm |
+      (($sm|if . then 1 else 0 end)+($tm|if . then 1 else 0 end)+($mm|if . then 1 else 0 end)) as $score |
+      {
+        grade:(if $score==3 then "green" elif $score==2 then "yellow" elif $score==1 then "red" else "invalid" end),
+        rank:(4-$score),score:$score,
+        dimensions:{size:$sm,transport:$tm,model:$mm},
+        exact_size_bytes:(if $sm then $sizes[0] else null end),
+        transport:(if $tm then $transports[0] else null end),
+        normalized_model:(if $mm then $models[0] else null end),
+        member_key:($m|map(.stable_path)|join("|")),
+        selectable_count:($m|length),raw_bytes:($m|map(.size_bytes)|add),members:$m
+      };
+    ([
+      ($candidates|sort_by(.size_bytes)|group_by(.size_bytes)[]),
+      ($candidates|sort_by(.size_bytes,.transport)|group_by([.size_bytes,((.transport // "")|ascii_downcase)])[]),
+      ($candidates|map(select(((.model|norm_model)|length)>0))|sort_by(.size_bytes,(.model|norm_model))|group_by([.size_bytes,(.model|norm_model)])[]),
+      ($candidates|map(select(((.model|norm_model)|length)>0))|sort_by(.size_bytes,.transport,(.model|norm_model))|group_by([.size_bytes,((.transport // "")|ascii_downcase),(.model|norm_model)])[])
+    ] | map(select(length>=2)) | map(describe(.)) | map(select(.grade!="invalid")) |
+      sort_by(.member_key,.rank) | group_by(.member_key) | map(sort_by(.rank)|.[0]) |
+      sort_by(.rank,-.selectable_count,-.raw_bytes,.member_key)) as $groups |
+    {
+      schema_version:1,review_kind:"zfs-matching-drive-groups",
+      groups:[ $groups | to_entries[] | .value as $g |
+        $g + {
+          group_index:(.key+1),
+          members:[$g.members|to_entries[]|.value + {match_index:(.key+1)}],
+          blocked_members:[ $inventory.disks[] | select(.eligible!=true) | select(.size_bytes==$g.exact_size_bytes) |
+            select(($g.dimensions.transport|not) or (((.transport // "")|ascii_downcase)==$g.transport)) |
+            select(($g.dimensions.model|not) or ((.model|norm_model)==$g.normalized_model)) |
+            {stable_path,serial,model,transport,size_bytes,reasons,warnings} ]
+        } | del(.rank,.member_key)
+      ]
+    }'
+}
+
+zfs.match.members.select() {
+  local members="$1" specification="$2" normalized index selected='[]' seen='[]' item
+  normalized="${specification//[[:space:]]/}"
+  if [[ "$(tr '[:upper:]' '[:lower:]' <<< "${normalized}")" == all ]]; then
+    jq -c 'map(del(.match_index))' <<< "${members}"
+    return
+  fi
+  normalized="${normalized#[}"
+  normalized="${normalized%]}"
+  [[ -n "${normalized}" ]] || zfs.die "Drive member selection cannot be empty"
+  IFS=',' read -r -a indexes <<< "${normalized}"
+  for index in "${indexes[@]}"; do
+    [[ "${index}" =~ ^[1-9][0-9]*$ ]] || zfs.die "Invalid matching-drive index: ${index}"
+    jq -e --argjson index "${index}" 'index($index)==null' <<< "${seen}" >/dev/null || zfs.die "Matching-drive selection contains duplicate index ${index}"
+    item="$(jq -c --argjson index "$((index-1))" '.[$index] // empty' <<< "${members}")"
+    [[ -n "${item}" ]] || zfs.die "Matching-drive index is out of range: ${index}"
+    selected="$(jq -c --argjson item "${item}" '. + [$item]' <<< "${selected}")"
+    seen="$(jq -c --argjson index "${index}" '. + [$index]' <<< "${seen}")"
+  done
+  (( $(jq 'length' <<< "${selected}") >= 2 )) || zfs.die "Stripe requires at least two selected drives"
+  jq -c 'sort_by(.match_index) | map(del(.match_index))' <<< "${selected}"
+}
+
+zfs.match.choose.interactive() {
+  local groups="$1" group_count answer group members specification selected
+  group_count="$(jq '.groups|length' <<< "${groups}")"
+  ((group_count > 0)) || zfs.die "No matching group contains at least two eligible drives"
+  while true; do
+    printf '%s\n' "${groups}" | jq . >&2
+    answer="$(zfs.prompt "Select matching group number" "1")"
+    [[ "${answer}" =~ ^[1-9][0-9]*$ ]] || { zfs.warn "Enter a valid group number"; continue; }
+    group="$(jq -c --argjson index "$((answer-1))" '.groups[$index] // empty' <<< "${groups}")"
+    [[ -n "${group}" ]] || { zfs.warn "Matching group is out of range"; continue; }
+    members="$(jq -c '.members' <<< "${group}")"
+    specification="$(zfs.prompt "Select group members: all, [1,5,7], or none" "all")"
+    [[ "$(tr '[:upper:]' '[:lower:]' <<< "${specification//[[:space:]]/}")" != none ]] || continue
+    selected="$(zfs.match.members.select "${members}" "${specification}")"
+    jq -n -c --argjson devices "${selected}" --argjson group "${group}" '{devices:$devices,group:$group}'
+    return
+  done
 }
 
 zfs.config.review.json() {
@@ -971,12 +1126,13 @@ zfs.config.build() {
   local health_policy="${ZFS_DEFAULT_HEALTH_POLICY}" health_evidence="" health_evidence_root="" evidence_server=""
   local max_health_evidence_age_days="${ZFS_DEFAULT_HEALTH_EVIDENCE_AGE_DAYS}"
   local dataset="" mountpoint="" review_format="${ZFS_DEFAULT_REVIEW_FORMAT}" all_matches=0 non_interactive=0 allow_signature_wipe=0
+  local matching_drives_only=0 match_size_bytes="" match_members="" workload_profile="" dataset_properties_json=''
   local replace=0 inventory_file="" inventory candidates selected requested_bytes=0
   local lower_requested=0 upper_requested=0 candidate_count output="$(pwd -P)/zpool.config" tmp canonical
   local identifier matches match match_count response config_json grouped_json duplicate_count signature_count parsed_serials
   local order_result reorder_result
   local avoid_json='[]' serial_json='[]' model_json='[]' device_count=0 serial_count=0 selected_count interactive=0 explicit_selection=0 filter_size_json='null'
-  local health_json topology_advisories_json observed_hbas_json
+  local health_json topology_advisories_json observed_hbas_json matching_groups match_result match_json match_fingerprint config_schema=1
   local -a avoid_identifiers device_identifiers serial_identifiers model_filters
   avoid_identifiers=()
   device_identifiers=()
@@ -989,6 +1145,10 @@ zfs.config.build() {
       --vdev-type|--raidz) vdev_type="${2:?missing --vdev-type value}"; shift 2 ;;
       --vdev-count|--vdevs) vdev_count="${2:?missing --vdev-count value}"; shift 2 ;;
       --drives-per-vdev) per_vdev="${2:?missing --drives-per-vdev value}"; shift 2 ;;
+      --matching-drives-only) matching_drives_only=1; shift ;;
+      --match-size-bytes) match_size_bytes="${2:?missing --match-size-bytes value}"; shift 2 ;;
+      --match-members) match_members="${2:?missing --match-members value}"; shift 2 ;;
+      --workload-profile) workload_profile="$(tr '[:upper:]' '[:lower:]' <<< "${2:?missing --workload-profile value}")"; shift 2 ;;
       --type) transport="$(tr '[:upper:]' '[:lower:]' <<< "${2:?missing --type value}")"; shift 2 ;;
       --media) media="$(tr '[:upper:]' '[:lower:]' <<< "${2:?missing --media value}")"; shift 2 ;;
       --size) requested_size="${2:?missing --size value}"; shift 2 ;;
@@ -1039,6 +1199,28 @@ zfs.config.build() {
   case "${media}" in hdd|ssd|any) ;; *) zfs.die "Unsupported media filter: ${media}" ;; esac
   case "${review_format}" in pretty-json|table) ;; *) zfs.die "Review format must be pretty-json or table" ;; esac
   case "${device_order}" in auto|slot|selection|stable-path) ;; *) zfs.die "Device order must be auto, slot, selection, or stable-path" ;; esac
+  [[ -z "${match_size_bytes}" || "${match_size_bytes}" =~ ^[1-9][0-9]*$ ]] || zfs.die "--match-size-bytes must be a positive integer"
+  if ((non_interactive == 0)) && [[ -r /dev/tty && -w /dev/tty ]] && [[ -z "${vdev_type}" ]]; then
+    vdev_type="$(zfs.prompt "Data vdev type: stripe (RAID0-like), mirror, raidz1, raidz2, or raidz3" "raidz2")"
+  fi
+  if [[ "${vdev_type}" == raid0 ]]; then zfs.die "Use the ZFS topology name stripe, not raid0"; fi
+  if [[ "${vdev_type}" == stripe ]]; then
+    matching_drives_only=1
+    [[ -z "${vdev_count}" && -z "${per_vdev}" ]] || zfs.die "Stripe infers its width from selected members; omit --vdev-count and --drives-per-vdev"
+    if ((all_matches == 1)) && [[ -n "${match_members}" && "$(tr '[:upper:]' '[:lower:]' <<< "${match_members}")" != all ]]; then
+      zfs.die "--all-matches conflicts with a subset-valued --match-members"
+    fi
+    [[ -n "${match_members}" || "${all_matches}" -eq 0 ]] || match_members=all
+    if [[ -z "${workload_profile}" ]] && ((non_interactive == 0)) && [[ -r /dev/tty && -w /dev/tty ]]; then
+      workload_profile="$(zfs.prompt "Workload profile: fast, small, mix, or large" "")"
+    fi
+    [[ -n "${workload_profile}" ]] || zfs.die "Stripe requires --workload-profile fast|small|mix|large"
+    zfs.workload.profile.validate "${workload_profile}"
+    dataset_properties_json="$(zfs.workload.profile.properties "${workload_profile}")"
+    config_schema=2
+  elif [[ -n "${workload_profile}" || "${matching_drives_only}" -eq 1 || -n "${match_size_bytes}" || -n "${match_members}" ]]; then
+    zfs.die "Matching-drive and workload-profile options currently require --vdev-type stripe"
+  fi
   dataset="${dataset:-${pool}/${ZFS_DEFAULT_DATASET_LEAF}}"
   mountpoint="${mountpoint:-/media/${dataset}}"
   [[ "${dataset}" == "${pool}/"* ]] || zfs.die "Dataset must be a child of pool ${pool}"
@@ -1088,6 +1270,7 @@ zfs.config.build() {
 
   candidates="$(jq -c \
     --arg transport "${transport}" --arg media "${media}" \
+    --argjson match_size "${match_size_bytes:-0}" \
     --argjson minimum "${lower_requested}" --argjson maximum "${upper_requested}" --argjson use_size "$( [[ -n "${requested_size}" ]] && printf true || printf false )" \
     --argjson avoided "${avoid_json}" --argjson models "${model_json}" '
       def norm_model: ascii_downcase | gsub("[[:space:]]+"; " ") | gsub("^[[:space:]]+|[[:space:]]+$"; "");
@@ -1096,13 +1279,16 @@ zfs.config.build() {
         select(.eligible == true) |
         select($transport == "any" or ((.transport // "")|ascii_downcase) == $transport) |
         select($media == "any" or (.media // (if .rotational then "hdd" else "ssd" end)) == $media) |
+        select($match_size == 0 or .size_bytes == $match_size) |
         select(($use_size|not) or (.size_bytes >= $minimum and .size_bytes <= $maximum)) |
         select(($models|length)==0 or ([ $models[] | norm_model ] | index(($disk.model|norm_model))) != null) |
         select(([$avoided[] as $a | (.path == $a or .stable_path == $a or .wwn == $a or .serial == $a or .kernel == $a)] | any) | not)
       ] | sort_by(if .observed_slot_index==null then 1 else 0 end,.observed_slot_scope,.observed_slot_index,.stable_path)' <<< "${inventory}")"
 
-  zfs.config.review.print "${inventory}" "${candidates}" "${transport}" "${media}" \
-    "${filter_size_json}" "${model_json}" "${avoid_json}" "${review_format}"
+  if [[ "${vdev_type}" != stripe ]]; then
+    zfs.config.review.print "${inventory}" "${candidates}" "${transport}" "${media}" \
+      "${filter_size_json}" "${model_json}" "${avoid_json}" "${review_format}"
+  fi
 
   if [[ -n "${device_identifiers[*]-}" ]]; then
     device_count="${#device_identifiers[@]}"
@@ -1130,6 +1316,21 @@ zfs.config.build() {
       fi
       selected="$(jq -c --argjson item "${match}" '. + [$item]' <<< "${selected}")"
     done
+  elif [[ "${vdev_type}" == stripe ]]; then
+    candidate_count="$(jq 'length' <<< "${candidates}")"
+    ((candidate_count >= 2)) || zfs.die "Fewer than two eligible disks match the supplied stripe filters"
+    matching_groups="$(zfs.match.groups "${inventory}" "${candidates}")"
+    if ((non_interactive == 0)) && [[ -r /dev/tty && -w /dev/tty ]]; then
+      interactive=1
+      match_result="$(zfs.match.choose.interactive "${matching_groups}")"
+      selected="$(jq -c '.devices' <<< "${match_result}")"
+    else
+      [[ -n "${match_size_bytes}" ]] || zfs.die "Non-interactive stripe matching requires --match-size-bytes or explicit --device/--serial selection"
+      [[ -n "${match_members}" ]] || zfs.die "Non-interactive stripe matching requires --match-members all|[INDEX,...]"
+      printf '%s\n' "${matching_groups}" | jq .
+      selected="$(jq -c '[to_entries[]|.value + {match_index:(.key+1)}]' <<< "${candidates}")"
+      selected="$(zfs.match.members.select "${selected}" "${match_members}")"
+    fi
   else
     candidate_count="$(jq 'length' <<< "${candidates}")"
     [[ "${candidate_count}" -gt 0 ]] || zfs.die "No eligible disks match the supplied filters"
@@ -1150,6 +1351,21 @@ zfs.config.build() {
   if [[ "${signature_count}" -gt 0 && "${allow_signature_wipe}" -ne 1 ]]; then
     zfs.die "Selected devices contain signatures; rerun with explicit --allow-signature-wipe only after review"
   fi
+  match_json='null'
+  match_fingerprint=''
+  if [[ "${vdev_type}" == stripe ]]; then
+    ((selected_count >= 2)) || zfs.die "Stripe requires at least two selected drives"
+    match_json="$(zfs.match.grade "${selected}")"
+    [[ "$(jq -r '.dimensions.size' <<< "${match_json}")" == true ]] || zfs.die "Stripe matching requires every selected drive to have the same exact byte capacity"
+    match_fingerprint="$(zfs.match.fingerprint "${selected}")"
+    match_json="$(jq -c --arg fingerprint "${match_fingerprint}" '. + {mode:"exact-size-graded",fingerprint:$fingerprint}' <<< "${match_json}")"
+    case "$(jq -r '.grade' <<< "${match_json}")" in
+      green) zfs.log "Selected stripe cohort grade: GREEN (size, transport, and model match)" ;;
+      yellow) zfs.warn "Selected stripe cohort grade: YELLOW (only two matching dimensions)" ;;
+      red) zfs.warn "Selected stripe cohort grade: RED (only exact size matches; mixed transport/model risk)" ;;
+      *) zfs.die "Selected stripe cohort does not satisfy the exact-size matching policy" ;;
+    esac
+  fi
 
   order_result="$(zfs.config.order.resolve "${selected}" "${device_order}" "${explicit_selection}")"
   selected="$(jq -c '.devices' <<< "${order_result}")"
@@ -1167,32 +1383,54 @@ zfs.config.build() {
       order_source="operator-csv"
       order_requires_manual=false
     fi
-    vdev_type="${vdev_type:-$(zfs.prompt "Data vdev type: mirror, raidz1, raidz2, or raidz3" "raidz2")}"
-    vdev_count="${vdev_count:-$(zfs.prompt "Number of equal-width data vdevs" "1")}"
-    if [[ "${vdev_count}" =~ ^[1-9][0-9]*$ ]] && ((selected_count % vdev_count == 0)); then
-      per_vdev="${per_vdev:-$(zfs.prompt "Devices per vdev" "$((selected_count / vdev_count))")}"
-    else
-      per_vdev="${per_vdev:-$(zfs.prompt "Devices per vdev" "")}"
+    if [[ "${vdev_type}" != stripe ]]; then
+      vdev_type="${vdev_type:-$(zfs.prompt "Data vdev type: stripe (RAID0-like), mirror, raidz1, raidz2, or raidz3" "raidz2")}"
+      vdev_count="${vdev_count:-$(zfs.prompt "Number of equal-width data vdevs" "1")}"
+      if [[ "${vdev_count}" =~ ^[1-9][0-9]*$ ]] && ((selected_count % vdev_count == 0)); then
+        per_vdev="${per_vdev:-$(zfs.prompt "Devices per vdev" "$((selected_count / vdev_count))")}"
+      else
+        per_vdev="${per_vdev:-$(zfs.prompt "Devices per vdev" "")}"
+      fi
     fi
   else
     [[ "${order_requires_manual}" != true ]] || zfs.die "Non-interactive generation requires --device-order slot|selection|stable-path or an ordered --serial/--device selection when automatic slot ordering is ambiguous"
     [[ -n "${vdev_type}" ]] || zfs.die "Non-interactive generation requires --vdev-type"
-    [[ -n "${vdev_count}" || -n "${per_vdev}" ]] || zfs.die "Non-interactive generation requires --vdev-count or --drives-per-vdev"
-    if [[ -z "${vdev_count}" ]]; then
-      [[ "${per_vdev}" =~ ^[1-9][0-9]*$ && $((selected_count % per_vdev)) -eq 0 ]] || zfs.die "Selected device count is not divisible by --drives-per-vdev"
-      vdev_count="$((selected_count / per_vdev))"
-    elif [[ -z "${per_vdev}" ]]; then
-      [[ "${vdev_count}" =~ ^[1-9][0-9]*$ && $((selected_count % vdev_count)) -eq 0 ]] || zfs.die "Selected device count is not divisible by --vdev-count"
-      per_vdev="$((selected_count / vdev_count))"
+    if [[ "${vdev_type}" != stripe ]]; then
+      [[ -n "${vdev_count}" || -n "${per_vdev}" ]] || zfs.die "Non-interactive generation requires --vdev-count or --drives-per-vdev"
+      if [[ -z "${vdev_count}" ]]; then
+        [[ "${per_vdev}" =~ ^[1-9][0-9]*$ && $((selected_count % per_vdev)) -eq 0 ]] || zfs.die "Selected device count is not divisible by --drives-per-vdev"
+        vdev_count="$((selected_count / per_vdev))"
+      elif [[ -z "${per_vdev}" ]]; then
+        [[ "${vdev_count}" =~ ^[1-9][0-9]*$ && $((selected_count % vdev_count)) -eq 0 ]] || zfs.die "Selected device count is not divisible by --vdev-count"
+        per_vdev="$((selected_count / vdev_count))"
+      fi
     fi
   fi
   zfs.config.validate.topology.args "${pool}" "${vdev_type}" "${vdev_count}" "${per_vdev}" "${selected_count}"
 
-  grouped_json="$(jq -c --arg type "${vdev_type}" --argjson count "${vdev_count}" --argjson width "${per_vdev}" '
+  if [[ "${vdev_type}" == stripe ]]; then
+    grouped_json="$(jq -c '
+      def device($index): .[$index] | {
+        label:("D" + (($index+1)|tostring|if length==1 then "0"+. else . end)),
+        path:.stable_path, expected_wwn:.wwn, expected_serial:.serial,
+        expected_size_bytes:.size_bytes, expected_transport:.transport,
+        expected_model:(.model // ""),
+        logical_sector_bytes:.logical_sector_bytes, physical_sector_bytes:.physical_sector_bytes,
+        observed_slot_index:(.observed_slot_index // null),
+        observed_slot_source:(.observed_slot_source // ""),
+        observed_slot_scope:(.observed_slot_scope // ""),
+        observed_hctl:(.observed_hctl // ""),
+        observed_fault_domain:(.fault_domain // "unknown"),
+        expected_health:{policy:.health_policy,effective:.effective_health,evidence_source_digest:(.health_evidence.source_digest // null)}
+      };
+      [range(0;length) as $index | {name:("data-"+($index|tostring)),type:"disk",devices:[device($index)]}]' <<< "${selected}")"
+  else
+    grouped_json="$(jq -c --arg type "${vdev_type}" --argjson count "${vdev_count}" --argjson width "${per_vdev}" '
     def device($index): .[$index] | {
       label:("D" + (($index+1)|tostring|if length==1 then "0"+. else . end)),
       path:.stable_path, expected_wwn:.wwn, expected_serial:.serial,
       expected_size_bytes:.size_bytes, expected_transport:.transport,
+      expected_model:(.model // ""),
       logical_sector_bytes:.logical_sector_bytes, physical_sector_bytes:.physical_sector_bytes,
       observed_slot_index:(.observed_slot_index // null),
       observed_slot_source:(.observed_slot_source // ""),
@@ -1205,34 +1443,40 @@ zfs.config.build() {
       name:("data-"+($v|tostring)), type:$type,
       devices:[range(0;$width) as $d | device(($v*$width)+$d)]
     }]' <<< "${selected}")"
+  fi
 
   health_json="$(jq -c '{policy:.health_policy,evidence:.health_evidence}' <<< "${inventory}")"
   observed_hbas_json="$(jq -c '[.[].hba // "unknown"]|unique' <<< "${selected}")"
   topology_advisories_json="$(jq -n -c --argjson hbas "${observed_hbas_json}" 'if ($hbas|length)==1 then ["single-hba"] else [] end')"
   config_json="$(jq -n -S \
     --arg pool "${pool}" --arg dataset "${dataset}" --arg mountpoint "${mountpoint}" \
+    --argjson schema "${config_schema}" --arg profile "${workload_profile}" --argjson dataset_properties "${dataset_properties_json:-null}" \
     --arg transport "${transport}" --arg media "${media}" --argjson allow_wipe "${allow_signature_wipe}" \
     --argjson size_filter "${filter_size_json}" --argjson avoided "${avoid_json}" --argjson models "${model_json}" --argjson serials "${serial_json}" \
+    --argjson match_size "${match_size_bytes:-0}" --argjson matching "${match_json}" \
     --argjson tolerance "${tolerance}" --argjson vdevs "${grouped_json}" --argjson health "${health_json}" \
     --arg order_requested "${order_requested}" --arg order_effective "${order_effective}" --arg order_source "${order_source}" \
     --argjson observed_hbas "${observed_hbas_json}" --argjson topology_advisories "${topology_advisories_json}" '
     {
-      schema_version:1,
+      schema_version:$schema,
       generated_by:"setup/storage/zpool.config.sh",
       pool:{
         name:$pool,allow_signature_wipe:($allow_wipe==1),
         properties:{ashift:12,autotrim:"off"},
         filesystem_properties:{compression:"lz4",atime:"off",xattr:"sa",acltype:"posix",dnodesize:"auto",mountpoint:"none",canmount:"off"}
       },
-      selection:{
-        filters:{transport:(if $transport=="any" then [] else [$transport] end),media:$media,size_bytes:$size_filter,avoided:$avoided,models:$models,serials:$serials},
+      selection:({
+        filters:{transport:(if $transport=="any" then [] else [$transport] end),media:$media,size_bytes:$size_filter,match_size_bytes:(if $match_size==0 then null else $match_size end),avoided:$avoided,models:$models,serials:$serials},
         health:$health,
         ordering:{requested:$order_requested,effective:$order_effective,source:$order_source},
         expected_size_tolerance_percent:$tolerance
-      },
-      topology:{grouping:"contiguous",observed_hbas:$observed_hbas,advisories:$topology_advisories},
+      } + (if $schema==2 then {matching:$matching} else {} end)),
+      topology:(if $schema==2 then {
+        layout:"stripe",redundancy:"none",grouping:"single-disk-top-level-vdevs",
+        observed_hbas:$observed_hbas,advisories:($topology_advisories+["no-redundancy"]+(if $matching.grade=="red" then ["red-match"] else [] end))
+      } else {grouping:"contiguous",observed_hbas:$observed_hbas,advisories:$topology_advisories} end),
       vdevs:$vdevs,
-      datasets:[{name:$dataset,mountpoint:$mountpoint,properties:{canmount:"on",recordsize:"1M",dedup:"off"}}]
+      datasets:[{name:$dataset,mountpoint:$mountpoint,properties:(if $schema==2 then $dataset_properties else {canmount:"on",recordsize:"1M",dedup:"off"} end)} + (if $schema==2 then {profile:$profile} else {} end)]
     }')"
 
   zfs.warn "Logical vdev grouping is not physical fault-domain isolation. Review HBAs, expanders, backplanes, and power domains."
@@ -1243,7 +1487,7 @@ zfs.config.build() {
   else
     printf '%s\n' "${config_json}" | jq -r '
       "Pool: \(.pool.name)",
-      "Layout: \(.vdevs|length) x \(.vdevs[0].devices|length) \(.vdevs[0].type)",
+      (if .topology.layout=="stripe" then "Layout: stripe across \(.vdevs|length) single-disk top-level vdevs" else "Layout: \(.vdevs|length) x \(.vdevs[0].devices|length) \(.vdevs[0].type)" end),
       (.datasets[] | "Dataset: \(.name) -> \(.mountpoint)")' >&2
   fi
 
@@ -1261,7 +1505,11 @@ zfs.config.print.topology() {
   local config="$1"
   jq -r '
     "Pool: \(.pool.name)",
-    "Layout: \(.vdevs|length) x \(.vdevs[0].devices|length) \(.vdevs[0].type)",
+    (if .topology.layout=="stripe" then
+       "Layout: stripe across \(.vdevs|length) single-disk top-level vdevs (RAID0-like; no redundancy)",
+       "Match grade: \(.selection.matching.grade|ascii_upcase) dimensions=\(.selection.matching.dimensions)",
+       "Workload profile: \(.datasets[0].profile)"
+     else "Layout: \(.vdevs|length) x \(.vdevs[0].devices|length) \(.vdevs[0].type)" end),
     "Health policy: \(.selection.health.policy)",
     (if .selection.ordering then "Device order: requested=\(.selection.ordering.requested) effective=\(.selection.ordering.effective) source=\(.selection.ordering.source)" else "Device order: legacy-unrecorded" end),
     "Observed HBAs: \(.topology.observed_hbas|join(","))",
@@ -1285,9 +1533,9 @@ zfs.config.validate.structure() {
   jq -e . "${config}" >/dev/null || zfs.die "Configuration is not valid JSON: ${config}"
   jq -e '
     . as $root |
-    def allowed_vdev: . == "mirror" or . == "raidz1" or . == "raidz2" or . == "raidz3";
-    def minimum_width($type): if $type=="mirror" then 2 elif $type=="raidz1" then 3 elif $type=="raidz2" then 4 elif $type=="raidz3" then 5 else 999999 end;
-    .schema_version == 1 and
+    def allowed_vdev: . == "disk" or . == "mirror" or . == "raidz1" or . == "raidz2" or . == "raidz3";
+    def minimum_width($type): if $type=="disk" then 1 elif $type=="mirror" then 2 elif $type=="raidz1" then 3 elif $type=="raidz2" then 4 elif $type=="raidz3" then 5 else 999999 end;
+    (.schema_version == 1 or .schema_version == 2) and
     (.pool.name | type == "string" and test("^[A-Za-z][A-Za-z0-9_.:-]*$")) and
     (.pool.allow_signature_wipe | type == "boolean") and
     (.pool.properties|keys|sort) == ["ashift","autotrim"] and
@@ -1306,6 +1554,7 @@ zfs.config.validate.structure() {
     (.selection.filters.avoided | type=="array" and all(.[]; type=="string")) and
     (.selection.filters.models | type=="array" and all(.[]; type=="string" and length>0)) and
     (.selection.filters.serials | type=="array" and all(.[]; type=="string" and length>0)) and
+    ((.selection.filters.match_size_bytes // null) == null or ((.selection.filters.match_size_bytes|type)=="number" and (.selection.filters.match_size_bytes|floor)==.selection.filters.match_size_bytes and .selection.filters.match_size_bytes>0)) and
     (.selection.filters.size_bytes == null or (
       (.selection.filters.size_bytes.minimum_bytes | type=="number" and floor==. and .>0) and
       (.selection.filters.size_bytes.maximum_bytes | type=="number" and floor==. and .>0) and
@@ -1325,9 +1574,9 @@ zfs.config.validate.structure() {
       (.selection.ordering.effective | .=="slot" or .=="selection" or .=="stable-path") and
       (.selection.ordering.source | type=="string" and length>0)
     )) and
-    (.topology.grouping == null or .topology.grouping == "contiguous") and
+    (.topology.grouping == null or .topology.grouping == "contiguous" or .topology.grouping == "single-disk-top-level-vdevs") and
     (.topology.observed_hbas | type=="array" and length>0 and all(.[];type=="string" and length>0)) and
-    (.topology.advisories | type=="array" and all(.[];.=="single-hba")) and
+    (.topology.advisories | type=="array" and all(.[];.=="single-hba" or .=="no-redundancy" or .=="red-match")) and
     (.vdevs | type == "array" and length > 0) and
     (all(.vdevs[]; . as $v |
       (.name | type=="string" and length>0) and
@@ -1336,6 +1585,16 @@ zfs.config.validate.structure() {
     )) and
     ([.vdevs[].type]|unique|length)==1 and
     ([.vdevs[].devices|length]|unique|length)==1 and
+    (if .schema_version==2 then
+      .topology.layout=="stripe" and .topology.redundancy=="none" and .topology.grouping=="single-disk-top-level-vdevs" and
+      (.vdevs|length)>=2 and all(.vdevs[];.type=="disk" and (.devices|length)==1) and
+      .selection.matching.mode=="exact-size-graded" and
+      (.selection.matching.grade=="green" or .selection.matching.grade=="yellow" or .selection.matching.grade=="red") and
+      .selection.matching.dimensions.size==true and
+      (.selection.matching.exact_size_bytes|type)=="number" and .selection.matching.exact_size_bytes>0 and
+      (.selection.matching.selected_count|type)=="number" and .selection.matching.selected_count==(.vdevs|length) and
+      (.selection.matching.fingerprint|type)=="string" and (.selection.matching.fingerprint|test("^[0-9a-f]{64}$"))
+     else all(.vdevs[];.type!="disk") end) and
     ([.vdevs[].name]|length)==([.vdevs[].name]|unique|length) and
     (all(.vdevs[].devices[];
       (.label | type == "string") and
@@ -1344,6 +1603,7 @@ zfs.config.validate.structure() {
       (.expected_serial | type == "string" and length > 0) and
       (.expected_size_bytes | type == "number" and floor==. and . > 0) and
       (.expected_transport | .=="sas" or .=="sata" or .=="scsi" or .=="nvme" or .=="usb") and
+      ((.expected_model // "") | type=="string") and
       (.logical_sector_bytes | type=="number" and floor==. and .>0) and
       (.physical_sector_bytes | type=="number" and floor==. and .>0) and
       (.observed_slot_index == null or (.observed_slot_index|type=="number" and floor==. and .>=0)) and
@@ -1369,18 +1629,30 @@ zfs.config.validate.structure() {
     (all(.datasets[];
       (.name | type=="string" and startswith($root.pool.name+"/") and test("^[A-Za-z0-9_.:-]+(/[A-Za-z0-9_.:-]+)+$")) and
       (.mountpoint | type=="string" and startswith("/") and .!="/") and
-      (.properties|keys|sort)==["canmount","dedup","recordsize"] and
+      (if $root.schema_version==2 then
+        (.profile=="fast" or .profile=="small" or .profile=="mix" or .profile=="large") and
+        (.properties|keys|sort)==["canmount","dedup","logbias","recordsize","sync"] and
+        (.properties.logbias=="latency" or .properties.logbias=="throughput") and .properties.sync=="standard"
+       else (.properties|keys|sort)==["canmount","dedup","recordsize"] end) and
       (.properties.canmount=="on" or .properties.canmount=="off" or .properties.canmount=="noauto") and
       (.properties.recordsize | type=="string" and test("^(512|[1-9][0-9]*[KMG])$";"i")) and
       .properties.dedup=="off"
     )) and
+    (if .schema_version==2 then
+      (.datasets|length)==1 and .datasets[0].properties.sync=="standard" and
+      (if .datasets[0].profile=="fast" then .datasets[0].properties.recordsize=="1M" and .datasets[0].properties.logbias=="throughput"
+       elif .datasets[0].profile=="small" then .datasets[0].properties.recordsize=="64K" and .datasets[0].properties.logbias=="latency"
+       elif .datasets[0].profile=="mix" then .datasets[0].properties.recordsize=="128K" and .datasets[0].properties.logbias=="latency"
+       elif .datasets[0].profile=="large" then .datasets[0].properties.recordsize=="1M" and .datasets[0].properties.logbias=="latency"
+       else false end)
+     else true end) and
     ([.datasets[].name]|length)==([.datasets[].name]|unique|length) and
     ([.datasets[].mountpoint]|length)==([.datasets[].mountpoint]|unique|length)
   ' "${config}" >/dev/null || zfs.die "Configuration violates the general ZFS feature schema"
 
   pool="$(jq -r '.pool.name' "${config}")"
   case "${pool}" in
-    mirror|raidz|raidz1|raidz2|raidz3|spare|log|special|dedup)
+    disk|stripe|mirror|raidz|raidz1|raidz2|raidz3|spare|log|special|dedup)
       zfs.die "Reserved or unsafe pool name: ${pool}"
       ;;
   esac
@@ -1419,17 +1691,18 @@ zfs.inventory.match.config() {
 }
 
 zfs.preflight.validate.devices() {
-  local config="$1" inventory="$2" matched="$3" allow_wipe minimum maximum use_size tolerance failures expected_count policy
+  local config="$1" inventory="$2" matched="$3" allow_wipe minimum maximum use_size tolerance failures expected_count policy schema actual_devices actual_match expected_match actual_fingerprint
   allow_wipe="$(jq -r '.pool.allow_signature_wipe' "${config}")"
   use_size="$(jq -r '.selection.filters.size_bytes != null' "${config}")"
   minimum="$(jq -r '.selection.filters.size_bytes.minimum_bytes // 0' "${config}")"
   maximum="$(jq -r '.selection.filters.size_bytes.maximum_bytes // 0' "${config}")"
   tolerance="$(jq -r '.selection.expected_size_tolerance_percent' "${config}")"
   policy="$(jq -r '.selection.health.policy' "${config}")"
+  schema="$(jq -r '.schema_version' "${config}")"
 
   failures="$(jq -r \
     --argjson minimum "${minimum}" --argjson maximum "${maximum}" --argjson tolerance "${tolerance}" \
-    --argjson use_size "${use_size}" \
+    --argjson use_size "${use_size}" --argjson schema "${schema}" \
     --argjson allow_wipe "$( [[ "${allow_wipe}" == true ]] && printf 1 || printf 0 )" --arg policy "${policy}" '
     .[] |
     . as $m |
@@ -1439,6 +1712,7 @@ zfs.preflight.validate.devices() {
     elif .actual.wwn != .expected.expected_wwn then "\(.expected.label): WWN mismatch"
     elif .actual.serial != .expected.expected_serial then "\(.expected.label): serial mismatch"
     elif ((.actual.transport // "")|ascii_downcase) != .expected.expected_transport then "\(.expected.label): transport mismatch"
+    elif ((.expected.expected_model // "") != "" and ((.actual.model // "")|ascii_downcase|gsub("[[:space:]]+";" ")|gsub("^[[:space:]]+|[[:space:]]+$";"")) != ((.expected.expected_model // "")|ascii_downcase|gsub("[[:space:]]+";" ")|gsub("^[[:space:]]+|[[:space:]]+$";""))) then "\(.expected.label): model mismatch"
     elif .actual.logical_sector_bytes != .expected.logical_sector_bytes then "\(.expected.label): logical sector size mismatch"
     elif .actual.physical_sector_bytes != .expected.physical_sector_bytes then "\(.expected.label): physical sector size mismatch"
     elif (.expected.observed_slot_index != null and .actual.observed_slot_index != .expected.observed_slot_index) then "\(.expected.label): observed slot index drift"
@@ -1450,7 +1724,8 @@ zfs.preflight.validate.devices() {
     elif ($policy=="bht-required" and (.actual.health_evidence.accepted|not)) then "\(.expected.label): required BHT evidence was not accepted"
     elif ($policy=="bht-required" and .actual.health_evidence.source_digest != .expected.expected_health.evidence_source_digest) then "\(.expected.label): BHT evidence source digest changed"
     elif ($use_size and (.actual.size_bytes < $minimum or .actual.size_bytes > $maximum)) then "\(.expected.label): size outside configured byte range"
-    elif (((.actual.size_bytes - .expected.expected_size_bytes) | if . < 0 then -. else . end) > (.expected.expected_size_bytes * $tolerance / 100)) then "\(.expected.label): actual byte size differs from expected_size_bytes beyond tolerance"
+    elif ($schema==2 and .actual.size_bytes != .expected.expected_size_bytes) then "\(.expected.label): stripe member exact byte size changed"
+    elif ($schema==1 and (((.actual.size_bytes - .expected.expected_size_bytes) | if . < 0 then -. else . end) > (.expected.expected_size_bytes * $tolerance / 100))) then "\(.expected.label): actual byte size differs from expected_size_bytes beyond tolerance"
     elif (($allow_wipe == 0) and ((.actual.signatures|length) > 0)) then "\(.expected.label): signatures present while allow_signature_wipe=false"
     else empty end' "${matched}")"
   if [[ -n "${failures}" ]]; then
@@ -1463,6 +1738,17 @@ zfs.preflight.validate.devices() {
   [[ "$(jq '[.[].actual.stable_path] | unique | length' "${matched}")" -eq "${expected_count}" ]] || zfs.die "Matched device paths are not unique"
   [[ "$(jq '[.[].actual.wwn] | unique | length' "${matched}")" -eq "${expected_count}" ]] || zfs.die "Matched WWNs are not unique"
   [[ "$(jq '[.[].actual.serial] | unique | length' "${matched}")" -eq "${expected_count}" ]] || zfs.die "Matched serials are not unique"
+  if [[ "${schema}" -eq 2 ]]; then
+    actual_devices="$(jq -c '[.[].actual]' "${matched}")"
+    actual_match="$(zfs.match.grade "${actual_devices}")"
+    expected_match="$(jq -c '.selection.matching' "${config}")"
+    jq -e --argjson expected "${expected_match}" '
+      .grade==$expected.grade and .dimensions==$expected.dimensions and
+      .exact_size_bytes==$expected.exact_size_bytes and .selected_count==$expected.selected_count
+    ' <<< "${actual_match}" >/dev/null || zfs.die "Live stripe matching grade or dimensions changed after configuration"
+    actual_fingerprint="$(zfs.match.fingerprint "${actual_devices}")"
+    [[ "${actual_fingerprint}" == "$(jq -r '.fingerprint' <<< "${expected_match}")" ]] || zfs.die "Live stripe matching fingerprint changed after configuration"
+  fi
 }
 
 zfs.preflight.prepare() {
@@ -1528,7 +1814,7 @@ zfs.command.arrays() {
     ($config[0]) as $c | ($matched[0]) as $m |
     def options($flag;$object): reduce ($object|to_entries[]) as $p ([]; . + [$flag,($p.key+"="+($p.value|tostring))]);
     def pool_options: options("-o";$c.pool.properties) + options("-O";$c.pool.filesystem_properties);
-    def topology: reduce $c.vdevs[] as $v ([]; . + [$v.type] + [$v.devices[].path]);
+    def topology: reduce $c.vdevs[] as $v ([]; . + (if $v.type=="disk" then [$v.devices[0].path] else [$v.type] + [$v.devices[].path] end));
     def dataset_command($dataset):
       ["zfs","create"] + options("-o";({mountpoint:$dataset.mountpoint}+$dataset.properties)) + [$dataset.name];
     {
@@ -1706,7 +1992,8 @@ zfs.signatures.wipe() {
 }
 
 zfs.pool.apply() {
-  local plan_file="$1" plan_id="$2" confirm_pool="$3" mode="$4" confirmed="$5" evidence="${6:-}" evidence_root="${7:-}" evidence_server="${8:-}" max_age_days="${9:-}" pool state_dir command_json response accepted_config_source accepted_config
+  local plan_file="$1" plan_id="$2" confirm_pool="$3" mode="$4" confirmed="$5" evidence="${6:-}" evidence_root="${7:-}" evidence_server="${8:-}" max_age_days="${9:-}" stripe_risk="${10:-}" stripe_create="${11:-}"
+  local pool state_dir command_json response accepted_config_source accepted_config is_stripe expected_risk
   zfs.require.regular.entrypoint
   zfs.require.root
   [[ "${mode}" == "create" ]] || zfs.die "Creation requires the explicit option --mode create"
@@ -1714,10 +2001,29 @@ zfs.pool.apply() {
   [[ "$(jq -r '.plan_kind' "${plan_file}")" == "create" ]] || zfs.die "Signature-wipe plans cannot create a pool; wipe, re-inventory, and re-plan"
   [[ "$(jq -r '.requires_signature_wipe' "${plan_file}")" == false ]] || zfs.die "Creation plan still requires signature wiping"
   pool="$(jq -r '.configuration.pool.name' "${plan_file}")"
-  [[ "${confirm_pool}" == "${pool}" ]] || zfs.die "--confirm-create must exactly match pool name ${pool}"
+  is_stripe="$(jq -r '.configuration.topology.layout == "stripe"' "${plan_file}")"
+  if [[ "${is_stripe}" == true ]]; then
+    if [[ "$(jq -r '.configuration.selection.matching.grade' "${plan_file}")" == red ]]; then
+      expected_risk="RED-MATCH-NO-REDUNDANCY"
+    else
+      expected_risk="NO-REDUNDANCY"
+    fi
+    if [[ -n "${stripe_risk}" || -n "${stripe_create}" ]]; then
+      [[ "${stripe_risk}" == "${expected_risk}" ]] || zfs.die "--confirm-stripe-risk must exactly equal ${expected_risk}"
+      [[ "${stripe_create}" == "${pool}" ]] || zfs.die "--confirm-stripe-create must exactly match pool name ${pool}"
+    else
+      [[ -r /dev/tty && -w /dev/tty ]] || zfs.die "Non-interactive stripe creation requires both --confirm-stripe-risk and --confirm-stripe-create"
+      response="$(zfs.prompt "Type ${expected_risk} to acknowledge complete pool loss if any selected disk fails" "")"
+      [[ "${response}" == "${expected_risk}" ]] || zfs.die "Stripe risk was not acknowledged"
+      response="$(zfs.prompt "Type CREATE-STRIPE:${pool} to create the reviewed pool" "")"
+      [[ "${response}" == "CREATE-STRIPE:${pool}" ]] || zfs.die "Stripe creation was not confirmed"
+    fi
+  else
+    [[ "${confirm_pool}" == "${pool}" ]] || zfs.die "--confirm-create must exactly match pool name ${pool}"
+  fi
   zfs.lock.acquire "${pool}"
   zfs.plan.revalidate "${plan_file}" "${evidence}" "${evidence_root}" "${evidence_server}" "${max_age_days}"
-  if ((confirmed != 1)); then
+  if [[ "${is_stripe}" != true ]] && ((confirmed != 1)); then
     [[ -r /dev/tty && -w /dev/tty ]] || zfs.die "Non-interactive creation requires --yes"
     response="$(zfs.prompt "Type yes to create pool ${pool} from plan ${plan_id}" "no")"
     [[ "${response}" == "yes" ]] || zfs.die "Pool creation was not confirmed"
@@ -1755,6 +2061,27 @@ zfs.verify.topology() {
   expected_file="$(mktemp)"
   observed_file="$(mktemp)"
   zpool status -P "${pool}" > "${status_file}"
+  if [[ "$(jq -r '.topology.layout // ""' "${config}")" == stripe ]]; then
+    if grep -Eq '^[[:space:]]+(mirror|raidz[123]?|draid)[0-9:-]*[[:space:]]' "${status_file}"; then
+      cat "${status_file}" >&2
+      zfs.die "Post-create stripe unexpectedly contains a grouped or redundant top-level vdev"
+    fi
+    awk '$1 ~ /^\/dev\// {print $1}' "${status_file}" > "${observed_file}"
+    [[ "$(wc -l < "${observed_file}" | tr -d ' ')" -eq "$(jq '.vdevs|length' "${config}")" ]] || {
+      cat "${status_file}" >&2
+      zfs.die "Post-create stripe top-level device count mismatch"
+    }
+    while IFS= read -r path; do
+      basename="$(basename "${path}")"
+      grep -Eq -- "${basename}(-part1)?([[:space:]]|$)" "${status_file}" || {
+        zfs.warn "Post-create stripe is missing ${path}"
+        missing=1
+      }
+    done < <(jq -r '.vdevs[].devices[0].path' "${config}")
+    rm -f "${status_file}" "${expected_file}" "${observed_file}"
+    ((missing == 0)) || zfs.die "Post-create stripe device membership mismatch"
+    return
+  fi
   jq -r '.vdevs[] | "\(.type):\(.devices|length)"' "${config}" > "${expected_file}"
   awk '
     function emit() { if (active) print type ":" count }
@@ -1848,12 +2175,13 @@ Usage:
   setup/storage/zfs.sh plan [--config FILE] [--plan-file FILE] [evidence options]
   setup/storage/zfs.sh wipe-signatures --plan-file FILE --plan-id SHA256 --mode wipe-signatures --confirm-wipe POOL [--yes]
   setup/storage/zfs.sh apply --plan-file FILE --plan-id SHA256 --mode create --confirm-create POOL [--yes]
+  setup/storage/zfs.sh apply --plan-file FILE --plan-id SHA256 --mode create --confirm-stripe-risk TOKEN --confirm-stripe-create POOL
   setup/storage/zfs.sh status --pool POOL [--output text|json]
   setup/storage/zfs.sh verify [--config FILE]
   setup/storage/zfs.sh --help
 
-Configuration supports equal-width mirror, RAIDZ1, RAIDZ2, and RAIDZ3 data
-vdevs with operator-selected whole disks. Signature wiping is a distinct
+Configuration supports a nonredundant stripe of selected single-disk top-level
+vdevs plus equal-width mirror, RAIDZ1, RAIDZ2, and RAIDZ3 layouts. Signature wiping is a distinct
 reviewed action. Creation never adds zpool -f. Plan and destructive actions are
 refused from a streamed shell. Health is advisory unless an operator explicitly
 selects smart-required or bht-required.
@@ -1960,13 +2288,15 @@ zfs.action.wipe() {
 }
 
 zfs.action.apply() {
-  local plan_file="" plan_id="" mode="" confirm="" yes=0 health_evidence="" health_evidence_root="" evidence_server="" max_age_days=""
+  local plan_file="" plan_id="" mode="" confirm="" stripe_risk="" stripe_create="" yes=0 health_evidence="" health_evidence_root="" evidence_server="" max_age_days=""
   while (($#)); do
     case "$1" in
       --plan-file) plan_file="${2:?missing --plan-file value}"; shift 2 ;;
       --plan-id) plan_id="${2:?missing --plan-id value}"; shift 2 ;;
       --mode) mode="${2:?missing --mode value}"; shift 2 ;;
       --confirm-create) confirm="${2:?missing --confirm-create value}"; shift 2 ;;
+      --confirm-stripe-risk) stripe_risk="${2:?missing --confirm-stripe-risk value}"; shift 2 ;;
+      --confirm-stripe-create) stripe_create="${2:?missing --confirm-stripe-create value}"; shift 2 ;;
       --health-evidence) health_evidence="${2:?missing --health-evidence value}"; shift 2 ;;
       --health-evidence-root) health_evidence_root="${2:?missing --health-evidence-root value}"; shift 2 ;;
       --evidence-server) evidence_server="${2:?missing --evidence-server value}"; shift 2 ;;
@@ -1975,9 +2305,9 @@ zfs.action.apply() {
       *) zfs.die "Unknown apply option: $1" ;;
     esac
   done
-  [[ -n "${plan_file}" && -n "${plan_id}" && -n "${confirm}" && "${mode}" == create ]] || \
-    zfs.die "apply requires --plan-file, --plan-id, --mode create, and --confirm-create; non-interactive use also requires --yes"
-  zfs.pool.apply "${plan_file}" "${plan_id}" "${confirm}" "${mode}" "${yes}" "${health_evidence}" "${health_evidence_root}" "${evidence_server}" "${max_age_days}"
+  [[ -n "${plan_file}" && -n "${plan_id}" && "${mode}" == create ]] || \
+    zfs.die "apply requires --plan-file, --plan-id, and --mode create"
+  zfs.pool.apply "${plan_file}" "${plan_id}" "${confirm}" "${mode}" "${yes}" "${health_evidence}" "${health_evidence_root}" "${evidence_server}" "${max_age_days}" "${stripe_risk}" "${stripe_create}"
 }
 
 zfs.action.status() {

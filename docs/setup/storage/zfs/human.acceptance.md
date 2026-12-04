@@ -11,20 +11,46 @@ ineligible. Mounted filesystems, swap, LVM, mdraid, Ceph, ZFS membership,
 holders, non-whole disks, missing stable identity, and unapproved signatures
 remain hard blockers.
 
-## 1. Download the reviewed runner
+## 1. Download the published feature candidate
+
+Use the full feature commit SHA from the successful Pages deployment and
+remote validation. These are Pages URLs for human testing, not release assets:
+
+- `https://devs-guide.github.io/proxmox/setup/storage/zfs.sh`
+- `https://devs-guide.github.io/proxmox/setup/storage/zpool.config.sh`
+- `https://devs-guide.github.io/proxmox/cli/storage/zfs.pool.sh`
+
+The `?v=` query refreshes caches; it does not select a Git commit. The Pages
+snapshot must still represent the recorded SHA. Check every downloaded file
+against the immutable source at that commit before using it:
 
 ```bash
 umask 077
-mkdir -p /root/zfs-0.0.6-acceptance
-cd /root/zfs-0.0.6-acceptance
+FEATURE_SHA='<full-40-character-published-feature-sha>'
+PAGES_BASE='https://devs-guide.github.io/proxmox'
+mkdir -p /root/zfs-stripe-acceptance
+cd /root/zfs-stripe-acceptance
 
-wget -qO ./zfs.sh https://devs-guide.github.io/proxmox/setup/storage/zfs.sh
-chmod 0700 ./zfs.sh
+[[ "${FEATURE_SHA}" =~ ^[0-9a-f]{40}$ ]] || exit 1
+for source_path in setup/storage/zfs.sh setup/storage/zpool.config.sh cli/storage/zfs.pool.sh; do
+  local_name="./${source_path##*/}"
+  wget -qO "${local_name}" "${PAGES_BASE}/${source_path}?v=${FEATURE_SHA}"
+  wget -qO "${local_name}.source" +    "https://raw.githubusercontent.com/devs-guide/proxmox/${FEATURE_SHA}/${source_path}"
+  test -s "${local_name}" || exit 1
+  cmp -s "${local_name}" "${local_name}.source" || exit 1
+  sha256sum "${local_name}"
+done
+chmod 0700 ./zfs.sh ./zpool.config.sh
+bash -n ./zfs.sh ./zpool.config.sh ./zfs.pool.sh
 ./zfs.sh --help
+./zpool.config.sh --help
 ```
 
-Planning and destructive actions require this downloaded regular file. Do not
-stream those actions into Bash.
+Record the SHA, workflow run, Pages deployment commit, and three checksums.
+Planning and destructive actions require the downloaded regular runner.
+Recheck the published helper checksum before any later destructive action
+because the wrapper fetches that helper again from Pages. Stop if Pages has
+changed to another snapshot.
 
 If an earlier candidate generated a configuration ordered by WWN rather than
 slot, preserve it only as evidence and do not plan or create from it:
@@ -62,6 +88,10 @@ Confirm all of the following:
   `observed_hctl` agree with the controller or enclosure inventory.
 
 Stop if identity, current usage, or signature results are unexpected.
+
+For a nonredundant stripe, also confirm that every boot/OS backing disk and
+every active storage member remains visible but unselectable. The number of
+available bays or disks is not an acceptance requirement.
 
 ## 3. Generate the proposed configuration
 
@@ -322,6 +352,59 @@ the reviewed configuration, supply the same evidence options to `preflight`,
 
 ## 8. Separately authorized destructive branch
 
+### Stripe configuration and selection
+
+To review a ZFS stripe, request the topology and exactly one workload profile:
+
+```bash
+./zfs.sh configure \
+  --pool pool0 \
+  --vdev-type stripe \
+  --matching-drives-only \
+  --workload-profile mix \
+  --dataset pool0/data \
+  --mountpoint /media/zfs
+```
+
+Choose a displayed matching group, then select `all` or a subset such as
+`[1,5,7]`. The selection must contain at least two exact-size members. Record
+the final stable paths and the recalculated `GREEN`, `YELLOW`, or `RED` grade.
+Do not treat `/dev/sdX` names or a particular member count as authoritative.
+
+For deterministic automation, first review inventory and then use exact bytes
+plus an explicit member policy:
+
+```bash
+./zfs.sh configure \
+  --pool pool0 \
+  --vdev-type stripe \
+  --matching-drives-only \
+  --match-size-bytes EXACT_BYTES_FROM_INVENTORY \
+  --match-members all \
+  --workload-profile fast \
+  --device-order stable-path \
+  --non-interactive
+```
+
+Replace `EXACT_BYTES_FROM_INVENTORY` with the reviewed numeric byte count.
+For a subset, pass `--match-members '[1,5,7]'` using the displayed one-based
+indices. Then run the same review gates as for other layouts:
+
+```bash
+./zfs.sh validate-config --config ./zpool.config
+./zfs.sh preflight --config ./zpool.config
+./zfs.sh plan --config ./zpool.config --plan-file ./zpool.plan
+jq -e '
+  .configuration.topology.layout=="stripe" and
+  ([.configuration.vdevs[]|select(.type!="disk" or (.devices|length)!=1)]|length)==0 and
+  ([.commands.zpool_create[]|select(.=="stripe" or .=="raid0" or .=="disk" or .=="-f")]|length)==0
+' ./zpool.plan
+```
+
+Review the complete create command, exact stable paths, dataset properties,
+match grade, and plan ID. Keep the plan as evidence for the separately
+authorized creation step.
+
 If signatures are detected, ordinary creation remains blocked. A separately
 approved wipe requires `allow_signature_wipe: true`, a fresh signature-wipe
 plan, its exact plan ID, `--mode wipe-signatures`, the exact pool name, and
@@ -349,6 +432,13 @@ the hash or place a command substitution or hash on a line by itself. OpenZFS
 then creates its GPT/ZFS layout from the reviewed whole-disk paths; no
 preliminary manual partitioning is required.
 
+For a stripe plan, do not use the generic confirmation above. The runner asks
+for exactly two acknowledgements: `NO-REDUNDANCY` (or
+`RED-MATCH-NO-REDUNDANCY` for a red cohort), followed by
+`CREATE-STRIPE:<pool>`. In non-interactive operation the corresponding flags
+are `--confirm-stripe-risk TOKEN --confirm-stripe-create POOL`; `--yes` does
+not replace them.
+
 ## 9. Post-creation verification
 
 After an independently authorized creation:
@@ -370,9 +460,11 @@ done < <(
 )
 ```
 
-Confirm that the pool is `ONLINE`, both RAIDZ2 vdevs have the approved width
-and members, the dataset is mounted at its declared mountpoint, and every
-member now has the expected OpenZFS-managed GPT/ZFS layout.
+Confirm that the pool is `ONLINE`, its topology and members exactly match the
+reviewed plan, the dataset is mounted at its declared mountpoint, and every
+member now has the expected OpenZFS-managed GPT/ZFS layout. For stripe, every
+selected disk must appear as its own top-level vdev and no mirror, RAIDZ, or
+dRAID group may be present.
 
 Preserve `inventory.json`, `zpool.config`, `zpool.plan`, checksums, plan ID, and
 verification output as private acceptance evidence. Samba and LXC setup begin

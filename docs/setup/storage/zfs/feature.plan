@@ -1,9 +1,12 @@
-# Release 0.0.6: general local ZFS provisioning
+# General local ZFS provisioning and stripe candidate
 
 Release 0.0.6 adds an opt-in, locally executed ZFS workflow. It discovers
 whole disks, helps an operator select and group them, writes an editable
 `zpool.config`, validates that declaration against current hardware, and
 creates only the exact reviewed plan.
+
+The stripe extension below is a published feature candidate for human host
+testing. It is not part of the 0.0.6 release or a new release tag.
 
 The feature has no hostname, IP address, fixed disk count, fixed transport, or
 fixed pool-topology dependency. It is not part of the automatic Proxmox
@@ -82,9 +85,47 @@ accepts either `[SERIAL_01,SERIAL_02,...]` or a text file containing one serial
 per line; supplied order becomes vdev member order without relying on
 transient `/dev/sdX` names.
 
-Supported data-vdev types are `mirror`, `raidz1`, `raidz2`, and `raidz3`.
-Unmirrored stripes, special vdevs, cache, log, and hot-spare creation are out of
-scope for this release.
+Supported layouts are `stripe`, `mirror`, `raidz1`, `raidz2`, and `raidz3`.
+`stripe` is the ZFS name exposed by the CLI; the prompt describes it as
+RAID0-like for operators familiar with mdadm. ZFS does not create one grouped
+"stripe vdev": every selected disk is a single-disk top-level vdev and the
+pool distributes data across those vdevs. Loss of any member loses the pool.
+Special vdevs, cache, log, and hot-spare creation remain out of scope.
+
+### Matching-drive stripe selection
+
+Stripe configuration is independent of hostname, controller, bay count, and
+disk count. It requires at least two eligible whole disks but sets no fixed
+feature maximum. Inventory excludes every physical ancestor of the running
+root, boot, EFI, and swap devices. Active mdraid, LVM, Ceph, ZFS, mounted, and
+held devices remain visible with blocking reasons but cannot be selected.
+
+`--matching-drives-only` first groups eligible disks by exact byte capacity,
+then reviews common transport and normalized model. Cohorts are graded:
+
+- `GREEN`: exact size, transport, and non-empty model all match.
+- `YELLOW`: exact size plus transport or model match.
+- `RED`: only exact size matches.
+
+Interactive selection chooses a cohort and then accepts `all` or a one-based
+member list such as `[1,5,7]`. Non-interactive use supplies
+`--match-size-bytes`, `--match-members`, and any desired `--type`/`--model`
+filters, or selects stable devices/serials explicitly. The final selected
+subset is graded again and becomes one top-level vdev per disk; therefore
+`--vdev-count` and `--drives-per-vdev` are invalid for stripe.
+
+Exactly one workload profile is required for stripe:
+
+| Profile | Intended workload | `recordsize` | `logbias` |
+| --- | --- | --- | --- |
+| `fast` | sustained/raw ingest | `1M` | `throughput` |
+| `small` | many smaller files | `64K` | `latency` |
+| `mix` | mixed general files | `128K` | `latency` |
+| `large` | very large sequential files | `1M` | `latency` |
+
+All profiles retain LZ4 compression, `dedup=off`, `sync=standard`,
+`atime=off`, `xattr=sa`, and `dnodesize=auto`. They are conservative starting
+points rather than universal performance guarantees.
 
 Size units are explicit. `6TB` is decimal while `5.5TiB` is binary. Ambiguous
 forms such as `5.5T` are rejected. The generated filter stores minimum and
@@ -189,6 +230,13 @@ requires `--yes`:
 
 The tool never adds `zpool create -f`. After creation it verifies data-vdev
 type, width, device membership, pool properties, datasets, and mounted state.
+
+Stripe creation replaces the generic confirmation with exactly two explicit
+acknowledgements. Interactive use types the required risk phrase and
+`CREATE-STRIPE:<pool>`. Non-interactive use supplies
+`--confirm-stripe-risk NO-REDUNDANCY` (or
+`RED-MATCH-NO-REDUNDANCY` for a red cohort) together with
+`--confirm-stripe-create <pool>`. `--yes` cannot replace either acknowledgement.
 
 ## Release boundary
 
