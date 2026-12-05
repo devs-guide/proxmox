@@ -103,6 +103,8 @@ held devices remain visible with blocking reasons but cannot be selected.
 Matching groups are reviewed in a terminal table by default: one row per
 group with grade, count, size, model, transport, media, raw capacity, and
 blocked count, followed by indexed member details after a group is chosen.
+The selected order and final configuration review before `WRITE` also use
+tables, showing device identities and the pool, dataset, and topology summary.
 `--json` restores the full pretty JSON view; `--table` selects the table
 explicitly. `--log FILE` independently writes the full matching-group JSON
 with mode `0600` and refuses to overwrite an existing file.

@@ -229,6 +229,17 @@ selected_order_review="$(SELECTED="${INTERACTIVE_CANDIDATES}" HELPER="${HELPER}"
 ')"
 jq -e '.review_kind=="zfs-selected-device-order" and .selected_count==4 and .devices[0].order==1 and .devices[0].serial=="SER1" and .devices[0].observed_slot_index==1' \
   <<< "${selected_order_review}" >/dev/null || fail "selected order JSON rendering"
+SELECTED="${INTERACTIVE_CANDIDATES}" HELPER="${HELPER}" bash -c '
+  source "${HELPER}"
+  zfs.prompt() { printf "\n"; }
+  zfs.config.reorder.interactive "${SELECTED}" 0 table
+' > "${TMP}/selected-order-result.json" 2> "${TMP}/selected-order-table.txt"
+jq -e '.overridden==false and [.devices[].serial]==["SER1","SER2","SER3","SER4"]' \
+  "${TMP}/selected-order-result.json" >/dev/null || fail "table order changed selected devices"
+grep -Fq 'Selected device order (4 drives' "${TMP}/selected-order-table.txt" || fail "selected order table heading"
+grep -Eq 'ORDER[[:space:]]+SLOT[[:space:]]+DEVICE[[:space:]]+SERIAL' "${TMP}/selected-order-table.txt" || fail "selected order table columns"
+grep -Eq '1[[:space:]]+1[[:space:]]+/dev/sd1[[:space:]]+SER1' "${TMP}/selected-order-table.txt" || fail "selected order table first row"
+grep -Fq 'scope=host0:channel0' "${TMP}/selected-order-table.txt" || fail "selected order scope summary"
 reordered="$(SELECTED="${INTERACTIVE_CANDIDATES}" HELPER="${HELPER}" bash -c '
   source "${HELPER}"
   zfs.config.reorder.by.indexes "${SELECTED}" "4, 2, 1, 3"
@@ -620,6 +631,15 @@ mkdir -p "${TMP}/stripe-subset"
     --workload-profile fast --device-order slot --non-interactive --mountpoint "${TMP}/mount" >/dev/null
 )
 STRIPE_CONFIG="${TMP}/stripe-subset/zpool.config"
+STRIPE_REVIEW="$(cat "${STRIPE_CONFIG}")"
+bash -c 'source "$1"; zfs.config.final.review.print "$2" table' _ "${HELPER}" "${STRIPE_REVIEW}" > "${TMP}/stripe-final-table.txt"
+grep -Fq 'Configuration review:' "${TMP}/stripe-final-table.txt" || fail "final table heading"
+grep -Fq 'Layout: stripe across 3 top-level vdevs' "${TMP}/stripe-final-table.txt" || fail "final stripe layout summary"
+grep -Eq 'VDEV[[:space:]]+LABEL[[:space:]]+SLOT[[:space:]]+SERIAL' "${TMP}/stripe-final-table.txt" || fail "final table columns"
+grep -Eq 'data-0[[:space:]]+D01[[:space:]]+1[[:space:]]+SER1' "${TMP}/stripe-final-table.txt" || fail "final table first device"
+grep -Fq 'Dataset: zfspool/archive ->' "${TMP}/stripe-final-table.txt" || fail "final dataset summary"
+bash -c 'source "$1"; zfs.config.final.review.print "$2" pretty-json' _ "${HELPER}" "${STRIPE_REVIEW}" > "${TMP}/stripe-final.json"
+jq -e '.pool.name=="zfspool" and .topology.layout=="stripe" and (.vdevs|length)==3' "${TMP}/stripe-final.json" >/dev/null || fail "final JSON review"
 jq -e '
   (.vdevs|length)==3 and [.vdevs[].devices[0].expected_serial]==["SER1","SER3","SER5"] and
   .datasets[0].profile=="fast" and

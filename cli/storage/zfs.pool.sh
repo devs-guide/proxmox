@@ -1060,6 +1060,50 @@ zfs.config.selected.order.review.json() {
     }'
 }
 
+zfs.config.selected.order.review.print() {
+  local selected="$1" format="$2" count
+  if [[ "${format}" == pretty-json ]]; then
+    zfs.config.selected.order.review.json "${selected}"
+    return
+  fi
+  count="$(jq 'length' <<< "${selected}")"
+  printf 'Selected device order (%s drives; ORDER is the CSV reorder index):\n' "${count}"
+  jq -r '
+    ["ORDER","SLOT","DEVICE","SERIAL","WWN","BY-ID","HCTL","DOMAIN"],
+    (to_entries[] | [
+      (.key+1), (.value.observed_slot_index // "-"), (.value.path // "-"),
+      (.value.serial // "-"), (.value.wwn // "-"), (.value.stable_path // "-"),
+      (.value.observed_hctl // "-"), (.value.fault_domain // "unknown")
+    ]) | @tsv' <<< "${selected}" | zfs.table.align
+  jq -r '
+    "Slot evidence: source=\([.[].observed_slot_source // "unknown"]|unique|if length==1 then .[0] else "mixed" end) " +
+    "scope=\([.[].observed_slot_scope // "unknown"]|unique|if length==1 then .[0] else "mixed" end)"
+  ' <<< "${selected}"
+}
+
+zfs.config.final.review.print() {
+  local config="$1" format="$2"
+  if [[ "${format}" == pretty-json ]]; then jq . <<< "${config}"; return; fi
+  jq -r '
+    "Configuration review:",
+    "  Pool: \(.pool.name)",
+    "  Layout: \(.topology.layout // .vdevs[0].type) across \(.vdevs|length) top-level vdevs",
+    "  Redundancy: \(.topology.redundancy // "see vdev type")",
+    "  Match grade: \(.selection.matching.grade // "not applicable" | ascii_upcase)",
+    "  Ordering: \(.selection.ordering.effective // "unrecorded") (\(.selection.ordering.source // "unknown"))",
+    (.datasets[] | "  Dataset: \(.name) -> \(.mountpoint) (profile=\(.profile // "default"), recordsize=\(.properties.recordsize // "default"))"),
+    "  Advisories: \(if (.topology.advisories|length)>0 then .topology.advisories|join(", ") else "none" end)",
+    "  Full review: use --json; the saved zpool.config remains JSON."
+  ' <<< "${config}"
+  jq -r '
+    ["VDEV","LABEL","SLOT","SERIAL","BY-ID","MODEL","TYPE","HEALTH"],
+    (.vdevs[] | .name as $vdev | .devices[] | [
+      $vdev, .label, (.observed_slot_index // "-"), (.expected_serial // "-"),
+      (.path // "-"), (.expected_model // "-"), (.expected_transport // "-"),
+      (.expected_health.effective // "unknown")
+    ]) | @tsv' <<< "${config}" | zfs.table.align
+}
+
 zfs.config.choose.interactive() {
   local candidates="$1" selected='[]' item answer include_rest=0 exclude_rest=0 index=0 total
   total="$(jq 'length' <<< "${candidates}")"
@@ -1103,9 +1147,9 @@ zfs.config.reorder.by.indexes() {
 }
 
 zfs.config.reorder.interactive() {
-  local selected="$1" require_override="${2:-0}" response reordered
+  local selected="$1" require_override="${2:-0}" format="${3:-pretty-json}" response reordered
   printf '\n' >&2
-  zfs.config.selected.order.review.json "${selected}" >&2
+  zfs.config.selected.order.review.print "${selected}" "${format}" >&2
   response="$(zfs.prompt "Ordered indexes as CSV (Enter keeps this order)" "")"
   if [[ -z "${response}" ]]; then
     ((require_override == 0)) || zfs.die "Automatic slot ordering is ambiguous; enter a complete CSV order or rerun with an explicit --device-order mode"
@@ -1449,7 +1493,7 @@ zfs.config.build() {
 
   if ((non_interactive == 0)) && [[ -r /dev/tty && -w /dev/tty ]]; then
     interactive=1
-    reorder_result="$(zfs.config.reorder.interactive "${selected}" "$( [[ "${order_requires_manual}" == true ]] && printf 1 || printf 0 )")"
+    reorder_result="$(zfs.config.reorder.interactive "${selected}" "$( [[ "${order_requires_manual}" == true ]] && printf 1 || printf 0 )" "${review_format}")"
     selected="$(jq -c '.devices' <<< "${reorder_result}")"
     if [[ "$(jq -r '.overridden' <<< "${reorder_result}")" == true ]]; then
       order_effective="selection"
@@ -1554,7 +1598,7 @@ zfs.config.build() {
 
   zfs.warn "Logical vdev grouping is not physical fault-domain isolation. Review HBAs, expanders, backplanes, and power domains."
   if ((interactive == 1)); then
-    printf '%s\n' "${config_json}" | jq . >&2
+    zfs.config.final.review.print "${config_json}" "${review_format}" >&2
     response="$(zfs.prompt "Type WRITE to save this editable configuration" "")"
     [[ "${response}" == "WRITE" ]] || zfs.die "Configuration write was not confirmed"
   else

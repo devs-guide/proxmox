@@ -374,6 +374,10 @@ The default matching-group view is a table showing each group's grade, disk
 count, per-disk size, model, transport, media, raw capacity, and blocked count.
 After choosing a group, review the indexed member table before selecting
 `all` or a subset. Use `--json` for the full pretty-printed review instead.
+The selected device order and the configuration review before `WRITE` use the
+same display choice. In table mode, confirm each order number against its slot,
+serial, and stable path, then check the final pool, dataset, mountpoint,
+topology, and device rows before saving.
 `--log FILE` independently saves that full JSON review with private permissions;
 choose a new filename for each run. The older `--review-format` flag remains
 available for existing commands.
