@@ -760,15 +760,41 @@ mkdir -p "${TMP}/explicit-config"
 jq -e '([.vdevs[].devices[].expected_serial])==["SER1","SER2","SER3","SER4"]' \
   "${TMP}/explicit-config/zpool.config" >/dev/null || fail "explicit device selection"
 
-mkdir -p "${TMP}/numeric-pool-config"
-(
+mkdir -p "${TMP}/numeric-pool-config" "${TMP}/letter-pool-config"
+if (
   cd "${TMP}/numeric-pool-config"
   "${CONFIG_RUNNER}" --inventory-file "${TMP}/inventory.json" --type sas --non-interactive \
     --pool 24BAY --vdev-type stripe --matching-drives-only --match-size-bytes 6000000000000 \
-    --match-members '[1,2]' --workload-profile mix --device-order slot --mountpoint /media/24BAY >/dev/null
+    --match-members '[1,2]' --workload-profile mix --device-order slot \
+    --dataset 24BAY/data --mountpoint /media/24BAY > /dev/null 2> "${TMP}/numeric-pool.stderr"
+); then
+  fail "numeric-leading pool name was accepted"
+fi
+grep -Fq '[setup.storage.zfs][warn] ZFS pool names must begin with a letter.' \
+  "${TMP}/numeric-pool.stderr" || fail "numeric-leading pool name warning"
+[[ ! -e "${TMP}/numeric-pool-config/zpool.config" ]] || fail "invalid pool wrote a configuration"
+(
+  cd "${TMP}/letter-pool-config"
+  "${CONFIG_RUNNER}" --inventory-file "${TMP}/inventory.json" --type sas --non-interactive \
+    --pool bay24 --vdev-type stripe --matching-drives-only --match-size-bytes 6000000000000 \
+    --match-members '[1,2]' --workload-profile mix --device-order slot \
+    --dataset bay24/data --mountpoint /media/24BAY >/dev/null
 )
-jq -e '.pool.name=="24BAY" and .datasets[0].name=="24BAY/archive" and .datasets[0].mountpoint=="/media/24BAY"' \
-  "${TMP}/numeric-pool-config/zpool.config" >/dev/null || fail "numeric-leading pool name"
+LETTER_POOL_CONFIG="${TMP}/letter-pool-config/zpool.config"
+"${RUNNER}" validate-config --config "${LETTER_POOL_CONFIG}" >/dev/null
+jq '.pool.name="24BAY" | .datasets[0].name="24BAY/data"' \
+  "${LETTER_POOL_CONFIG}" > "${TMP}/numeric-pool-config/invalid.config"
+expect_failure "${RUNNER}" validate-config --config "${TMP}/numeric-pool-config/invalid.config"
+jq -e '.pool.name=="bay24" and .datasets[0].name=="bay24/data" and .datasets[0].mountpoint=="/media/24BAY"' \
+  "${LETTER_POOL_CONFIG}" >/dev/null || fail "letter-leading pool configuration"
+PROXMOX_ZFS_INVENTORY_FIXTURE="${TMP}/inventory.json" ZFS_TEST_CONFIG="${LETTER_POOL_CONFIG}" \
+  "${RUNNER}" plan --config "${LETTER_POOL_CONFIG}" --plan-file "${TMP}/letter-pool.plan" >/dev/null
+jq -e '
+  (.commands.zpool_create|index("bay24")!=null) and
+  (.commands.dataset_creates[0]|index("bay24/data")!=null) and
+  (.commands.dataset_creates[0]|index("mountpoint=/media/24BAY")!=null)
+' "${TMP}/letter-pool.plan" >/dev/null || fail "letter-leading pool creation commands"
+ok "digit-leading pool names exit with a warning; bay24 plans the requested dataset and mountpoint"
 
 expect_failure bash -c 'cd "$1" && "$2" --inventory-file "$3" --type sas --all-matches --non-interactive --vdev-type raidz2 --vdev-count 2 --drives-per-vdev 4' \
   _ "${TMP}" "${CONFIG_RUNNER}" "${TMP}/inventory.json"

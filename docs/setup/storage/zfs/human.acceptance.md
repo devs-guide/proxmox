@@ -358,13 +358,16 @@ To review a ZFS stripe, request the topology and exactly one workload profile:
 
 ```bash
 ./zfs.sh configure \
-  --pool pool0 \
+  --pool bay24 \
   --vdev-type stripe \
   --matching-drives-only \
   --workload-profile mix \
-  --dataset pool0/data \
-  --mountpoint /media/zfs
+  --dataset bay24/data \
+  --mountpoint /media/24BAY
 ```
+
+ZFS pool names must begin with a letter. A digit-leading name such as `24BAY`
+stops configuration with a warning; the mountpoint may still be `/media/24BAY`.
 
 Choose a displayed matching group, then select `all` or a subset such as
 `[1,5,7]`. The selection must contain at least two exact-size members. Record
