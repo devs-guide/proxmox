@@ -643,7 +643,10 @@ Options:
   --max-health-evidence-age-days N   Evidence freshness limit (default: 30)
   --all-matches                      Select every eligible filtered candidate
   --non-interactive                  Require deterministic selection/topology flags
-  --review-format FORMAT             pretty-json (default) or table
+  --table                            Table review (default for matching groups)
+  --json                             Pretty JSON review
+  --log FILE                         Save full matching-group JSON (mode 0600)
+  --review-format FORMAT             Compatibility alias: pretty-json or table
   --dataset POOL/DATASET             Dataset (default: <pool>/archive)
   --mountpoint PATH                  Dataset mountpoint (default: /media/<dataset>)
   --allow-signature-wipe             Permit a separate reviewed wipe plan
@@ -836,6 +839,44 @@ zfs.match.groups() {
     }'
 }
 
+zfs.table.align() {
+  if command -v column >/dev/null 2>&1; then
+    column -t -s $'\t'
+  else
+    awk -F '\t' '{ rows[NR]=$0; for (i=1;i<=NF;i++) if (length($i)>width[i]) width[i]=length($i); if (NF>fields) fields=NF }
+      END { for (r=1;r<=NR;r++) { n=split(rows[r],cells,"\t"); for (i=1;i<=fields;i++) printf "%-*s%s",width[i],(i<=n?cells[i]:""),(i==fields?"\n":"  ") } }'
+  fi
+}
+
+zfs.match.groups.print() {
+  local groups="$1" format="$2"
+  if [[ "${format}" == pretty-json ]]; then jq . <<< "${groups}"; return; fi
+  printf '%s\n' 'Matching drive groups (groups can overlap; choose one):'
+  jq -r '
+    def human: if .>=1099511627776 then (((./1099511627776)*100|round)/100|tostring)+"TiB" elif .>=1073741824 then (((./1073741824)*100|round)/100|tostring)+"GiB" else (tostring)+"B" end;
+    ["GROUP","GRADE","DISKS","EACH","SIZE_BYTES","MODEL","TYPE","MEDIA","RAW","BLOCKED"],
+    (.groups[] | [
+      .group_index, (.grade|ascii_upcase), .selectable_count,
+      (.exact_size_bytes|human), .exact_size_bytes,
+      (if .dimensions.model then (.members[0].model // .normalized_model) else "mixed" end),
+      (if .dimensions.transport then .transport else "mixed" end),
+      (if ([.members[]|(.media // (if .rotational then "hdd" else "ssd" end))]|unique|length)==1 then (.members[0].media // (if .members[0].rotational then "hdd" else "ssd" end)) else "mixed" end),
+      (.raw_bytes|human), (.blocked_members|length)
+    ]) | @tsv' <<< "${groups}" | zfs.table.align
+}
+
+zfs.match.members.print() {
+  local group="$1"
+  printf 'Group %s members (select all or one-based indexes):\n' "$(jq -r .group_index <<< "${group}")"
+  jq -r '
+    ["INDEX","SLOT","DEVICE","BY-ID","SERIAL","HEALTH","WARNINGS"],
+    (.members[] | [
+      .match_index, (.observed_slot_index // "-"), (.path // "-"),
+      (.stable_path // "-"), (.serial // "-"), (.effective_health // "unknown"),
+      ((.warnings // [])|if length==0 then "-" else join(",") end)
+    ]) | @tsv' <<< "${group}" | zfs.table.align
+}
+
 zfs.match.members.select() {
   local members="$1" specification="$2" normalized index selected='[]' seen='[]' item
   normalized="${specification//[[:space:]]/}"
@@ -860,16 +901,17 @@ zfs.match.members.select() {
 }
 
 zfs.match.choose.interactive() {
-  local groups="$1" group_count answer group members specification selected
+  local groups="$1" format="$2" group_count answer group members specification selected
   group_count="$(jq '.groups|length' <<< "${groups}")"
   ((group_count > 0)) || zfs.die "No matching group contains at least two eligible drives"
   while true; do
-    printf '%s\n' "${groups}" | jq . >&2
+    zfs.match.groups.print "${groups}" "${format}" >&2
     answer="$(zfs.prompt "Select matching group number" "1")"
     [[ "${answer}" =~ ^[1-9][0-9]*$ ]] || { zfs.warn "Enter a valid group number"; continue; }
     group="$(jq -c --argjson index "$((answer-1))" '.groups[$index] // empty' <<< "${groups}")"
     [[ -n "${group}" ]] || { zfs.warn "Matching group is out of range"; continue; }
     members="$(jq -c '.members' <<< "${group}")"
+    if [[ "${format}" == table ]]; then zfs.match.members.print "${group}" >&2; fi
     specification="$(zfs.prompt "Select group members: all, [1,5,7], or none" "all")"
     [[ "$(tr '[:upper:]' '[:lower:]' <<< "${specification//[[:space:]]/}")" != none ]] || continue
     selected="$(zfs.match.members.select "${members}" "${specification}")"
@@ -1134,7 +1176,7 @@ zfs.config.build() {
   local requested_size="" tolerance="${ZFS_DEFAULT_SIZE_TOLERANCE_PERCENT}"
   local health_policy="${ZFS_DEFAULT_HEALTH_POLICY}" health_evidence="" health_evidence_root="" evidence_server=""
   local max_health_evidence_age_days="${ZFS_DEFAULT_HEALTH_EVIDENCE_AGE_DAYS}"
-  local dataset="" mountpoint="" review_format="${ZFS_DEFAULT_REVIEW_FORMAT}" all_matches=0 non_interactive=0 allow_signature_wipe=0
+  local dataset="" mountpoint="" review_format="" review_format_explicit=0 log_file="" all_matches=0 non_interactive=0 allow_signature_wipe=0
   local matching_drives_only=0 match_size_bytes="" match_members="" workload_profile="" dataset_properties_json=''
   local replace=0 inventory_file="" inventory candidates selected requested_bytes=0
   local lower_requested=0 upper_requested=0 candidate_count output="$(pwd -P)/zpool.config" tmp canonical
@@ -1183,7 +1225,14 @@ zfs.config.build() {
       --max-health-evidence-age-days) max_health_evidence_age_days="${2:?missing evidence age value}"; shift 2 ;;
       --all-matches|--auto-select) all_matches=1; shift ;;
       --non-interactive) non_interactive=1; shift ;;
-      --review-format) review_format="${2:?missing --review-format value}"; shift 2 ;;
+      --review-format)
+        ((review_format_explicit == 0)) || zfs.die "Choose only one of --json, --table, or --review-format"
+        review_format="${2:?missing --review-format value}"; review_format_explicit=1; shift 2 ;;
+      --json|--table)
+        ((review_format_explicit == 0)) || zfs.die "Choose only one of --json, --table, or --review-format"
+        if [[ "$1" == --json ]]; then review_format=pretty-json; else review_format=table; fi
+        review_format_explicit=1; shift ;;
+      --log) log_file="${2:?missing --log file}"; shift 2 ;;
       --dataset) dataset="${2:?missing --dataset value}"; shift 2 ;;
       --mountpoint) mountpoint="${2:?missing --mountpoint value}"; shift 2 ;;
       --allow-signature-wipe) allow_signature_wipe=1; shift ;;
@@ -1206,13 +1255,16 @@ zfs.config.build() {
   ((${#device_identifiers[@]} == 0 || ${#serial_identifiers[@]} == 0)) || zfs.die "Use either --device or --serial, not both"
   case "${transport}" in sas|sata|scsi|nvme|usb|any) ;; *) zfs.die "Unsupported transport filter: ${transport}" ;; esac
   case "${media}" in hdd|ssd|any) ;; *) zfs.die "Unsupported media filter: ${media}" ;; esac
-  case "${review_format}" in pretty-json|table) ;; *) zfs.die "Review format must be pretty-json or table" ;; esac
+  case "${review_format}" in ""|pretty-json|table) ;; *) zfs.die "Review format must be pretty-json or table" ;; esac
   case "${device_order}" in auto|slot|selection|stable-path) ;; *) zfs.die "Device order must be auto, slot, selection, or stable-path" ;; esac
   [[ -z "${match_size_bytes}" || "${match_size_bytes}" =~ ^[1-9][0-9]*$ ]] || zfs.die "--match-size-bytes must be a positive integer"
   if ((non_interactive == 0)) && [[ -r /dev/tty && -w /dev/tty ]] && [[ -z "${vdev_type}" ]]; then
     vdev_type="$(zfs.prompt "Data vdev type: stripe (RAID0-like), mirror, raidz1, raidz2, or raidz3" "raidz2")"
   fi
   if [[ "${vdev_type}" == raid0 ]]; then zfs.die "Use the ZFS topology name stripe, not raid0"; fi
+  if [[ -z "${review_format}" ]]; then
+    if [[ "${vdev_type}" == stripe ]]; then review_format=table; else review_format="${ZFS_DEFAULT_REVIEW_FORMAT}"; fi
+  fi
   if [[ "${vdev_type}" == stripe ]]; then
     matching_drives_only=1
     [[ -z "${vdev_count}" && -z "${per_vdev}" ]] || zfs.die "Stripe infers its width from selected members; omit --vdev-count and --drives-per-vdev"
@@ -1306,6 +1358,7 @@ zfs.config.build() {
     serial_count="${#serial_identifiers[@]}"
   fi
   if ((device_count > 0 || serial_count > 0)); then
+    [[ -z "${log_file}" ]] || zfs.die "--log requires matching-drive group selection, not explicit --device or --serial"
     explicit_selection=1
     selected='[]'
     if ((serial_count > 0)); then
@@ -1329,18 +1382,29 @@ zfs.config.build() {
     candidate_count="$(jq 'length' <<< "${candidates}")"
     ((candidate_count >= 2)) || zfs.die "Fewer than two eligible disks match the supplied stripe filters"
     matching_groups="$(zfs.match.groups "${inventory}" "${candidates}")"
+    if [[ -n "${log_file}" ]]; then
+      zfs.config.safe.output "${log_file}"
+      [[ ! -e "${log_file}" ]] || zfs.die "JSON log already exists: ${log_file}"
+      [[ "$(cd "$(dirname "${log_file}")" && pwd -P)/$(basename "${log_file}")" != "$(cd "$(dirname "${output}")" && pwd -P)/$(basename "${output}")" ]] || zfs.die "JSON log must differ from the configuration path"
+      tmp="$(mktemp)"
+      printf '%s\n' "${matching_groups}" > "${tmp}"
+      zfs.write.atomic "${log_file}" 0600 "${tmp}"
+      rm -f "${tmp}"
+      zfs.log "Wrote matching-group JSON log ${log_file}"
+    fi
     if ((non_interactive == 0)) && [[ -r /dev/tty && -w /dev/tty ]]; then
       interactive=1
-      match_result="$(zfs.match.choose.interactive "${matching_groups}")"
+      match_result="$(zfs.match.choose.interactive "${matching_groups}" "${review_format}")"
       selected="$(jq -c '.devices' <<< "${match_result}")"
     else
       [[ -n "${match_size_bytes}" ]] || zfs.die "Non-interactive stripe matching requires --match-size-bytes or explicit --device/--serial selection"
       [[ -n "${match_members}" ]] || zfs.die "Non-interactive stripe matching requires --match-members all|[INDEX,...]"
-      printf '%s\n' "${matching_groups}" | jq .
+      zfs.match.groups.print "${matching_groups}" "${review_format}"
       selected="$(jq -c '[to_entries[]|.value + {match_index:(.key+1)}]' <<< "${candidates}")"
       selected="$(zfs.match.members.select "${selected}" "${match_members}")"
     fi
   else
+    [[ -z "${log_file}" ]] || zfs.die "--log requires matching-drive stripe selection"
     candidate_count="$(jq 'length' <<< "${candidates}")"
     [[ "${candidate_count}" -gt 0 ]] || zfs.die "No eligible disks match the supplied filters"
     if ((all_matches == 1)); then

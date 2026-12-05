@@ -642,6 +642,64 @@ jq -e '.grade=="yellow" and .score==2' <<< "${yellow_grade}" >/dev/null || fail 
 jq -e '.grade=="red" and .score==1' <<< "${red_grade}" >/dev/null || fail "red stripe grade"
 ok "stripe cohorts receive deterministic green, yellow, and red grades"
 
+group_inventory="$(cat "${TMP}/stripe-5.json")"
+group_candidates="$(jq -c '.disks' "${TMP}/stripe-5.json")"
+group_review="$(bash -c 'source "$1"; zfs.match.groups "$2" "$3"' _ "${HELPER}" "${group_inventory}" "${group_candidates}")"
+jq -e '.review_kind=="zfs-matching-drive-groups" and .groups[0].selectable_count==5 and .groups[0].grade=="green"' \
+  <<< "${group_review}" >/dev/null || fail "matching group JSON contract"
+bash -c 'source "$1"; zfs.match.groups.print "$2" table' _ "${HELPER}" "${group_review}" > "${TMP}/group-table.txt"
+grep -Eq 'GROUP[[:space:]]+GRADE[[:space:]]+DISKS' "${TMP}/group-table.txt" || fail "group table header"
+grep -Eq '1[[:space:]]+GREEN[[:space:]]+5[[:space:]]+.*TEST.*sas.*hdd' "${TMP}/group-table.txt" || fail "group table details"
+for count in 2 9; do
+  variable_review="$(bash -c 'source "$1"; zfs.match.groups "$2" "$3"' _ "${HELPER}" \
+    "$(jq -c --argjson count "${count}" '.disks=.disks[0:$count]' "${TMP}/inventory.json")" \
+    "$(jq -c --argjson count "${count}" '.disks[0:$count]' "${TMP}/inventory.json")")"
+  bash -c 'source "$1"; zfs.match.groups.print "$2" table' _ "${HELPER}" "${variable_review}" > "${TMP}/group-${count}-table.txt"
+  grep -Eq "1[[:space:]]+GREEN[[:space:]]+${count}[[:space:]]" "${TMP}/group-${count}-table.txt" || fail "group table count ${count}"
+done
+blocked_review="$(jq '.groups[0].blocked_members=[{stable_path:"/dev/disk/by-id/blocked-1"},{stable_path:"/dev/disk/by-id/blocked-2"}]' <<< "${group_review}")"
+bash -c 'source "$1"; zfs.match.groups.print "$2" table' _ "${HELPER}" "${blocked_review}" > "${TMP}/blocked-group-table.txt"
+grep -Eq '1[[:space:]]+GREEN[[:space:]]+5[[:space:]]+.*[[:space:]]2$' "${TMP}/blocked-group-table.txt" || fail "blocked group count"
+bash -c 'source "$1"; zfs.match.members.print "$2"' _ "${HELPER}" "$(jq -c '.groups[0]' <<< "${group_review}")" > "${TMP}/member-table.txt"
+grep -Eq 'INDEX[[:space:]]+SLOT[[:space:]]+DEVICE[[:space:]]+BY-ID' "${TMP}/member-table.txt" || fail "member table header"
+grep -Fq '/dev/disk/by-id/wwn-0x5000100000000001' "${TMP}/member-table.txt" || fail "member stable path"
+red_review="$(bash -c 'source "$1"; zfs.match.groups "$2" "$3"' _ "${HELPER}" \
+  "$(jq -c '.disks=.disks[0:3]|.disks[1].model="OTHER"|.disks[2].model="THIRD"|.disks[1].transport="sata"|.disks[2].transport="nvme"' "${TMP}/inventory.json")" \
+  "$(jq -c '.disks[0:3]|.[1].model="OTHER"|.[2].model="THIRD"|.[1].transport="sata"|.[2].transport="nvme"' "${TMP}/inventory.json")")"
+bash -c 'source "$1"; zfs.match.groups.print "$2" table' _ "${HELPER}" "${red_review}" > "${TMP}/red-group-table.txt"
+grep -Eq 'RED[[:space:]]+3[[:space:]]+.*mixed[[:space:]]+mixed' "${TMP}/red-group-table.txt" || fail "mixed group table labels"
+ok "group and member tables retain selection indexes, identities, and mixed-value warnings"
+
+for format in table json; do
+  directory="${TMP}/review-${format}"
+  mkdir -p "${directory}"
+  (
+    cd "${directory}"
+    "${CONFIG_RUNNER}" --inventory-file "${TMP}/stripe-2.json" --vdev-type stripe \
+      --matching-drives-only --match-size-bytes 6000000000000 --match-members all \
+      --workload-profile mix --device-order slot --non-interactive --"${format}" \
+      --log "${directory}/groups.json" > "${directory}/review.txt"
+  )
+  jq -e '.review_kind=="zfs-matching-drive-groups" and (.groups[0].members|length)==2' "${directory}/groups.json" >/dev/null || fail "${format} JSON log"
+  [[ "$(stat -c '%a' "${directory}/groups.json" 2>/dev/null || stat -f '%Lp' "${directory}/groups.json")" == 600 ]] || fail "${format} JSON log permissions"
+done
+grep -Fq 'Matching drive groups' "${TMP}/review-table/review.txt" || fail "--table output"
+jq -e '.review_kind=="zfs-matching-drive-groups"' "${TMP}/review-json/review.txt" >/dev/null || fail "--json output"
+cmp "${TMP}/review-table/groups.json" "${TMP}/review-json/groups.json" || fail "display flags changed JSON log"
+mkdir -p "${TMP}/review-default"
+(
+  cd "${TMP}/review-default"
+  "${CONFIG_RUNNER}" --inventory-file "${TMP}/stripe-2.json" --vdev-type stripe \
+    --matching-drives-only --match-size-bytes 6000000000000 --match-members all \
+    --workload-profile mix --device-order slot --non-interactive > ./review.txt
+)
+grep -Fq 'Matching drive groups' "${TMP}/review-default/review.txt" || fail "default matching-group view is a table"
+expect_failure bash -c 'cd "$1" && "$2" --vdev-type stripe --json --table' _ "${TMP}" "${CONFIG_RUNNER}"
+expect_failure bash -c 'cd "$1" && "$2" --vdev-type stripe --review-format pretty-json --table' _ "${TMP}" "${CONFIG_RUNNER}"
+expect_failure bash -c 'cd "$1" && "$2" --inventory-file "$3" --vdev-type stripe --matching-drives-only --match-size-bytes 6000000000000 --match-members all --workload-profile mix --device-order slot --non-interactive --log "$4"' \
+  _ "${TMP}/review-table" "${CONFIG_RUNNER}" "${TMP}/stripe-2.json" "${TMP}/review-table/groups.json"
+ok "table and JSON views are selectable; independent JSON logs are private and never overwritten"
+
 for spec in 'fast:1M:throughput' 'small:64K:latency' 'mix:128K:latency' 'large:1M:latency'; do
   IFS=: read -r profile recordsize logbias <<< "${spec}"
   directory="${TMP}/stripe-profile-${profile}"
@@ -858,6 +916,9 @@ grep -RInE '10[.]0[.]0[.]|exactly 18|18-disk|two-by-nine|2:9:9|nine-disk' "${RUN
 grep -Fq -- '--mode create' <("${RUNNER}" --help) || fail "help omits explicit creation mode"
 grep -Fq 'y/n/all/none' <("${CONFIG_RUNNER}" --help) || fail "help omits prompt behavior"
 grep -Fq -- '--review-format FORMAT' <("${CONFIG_RUNNER}" --help) || fail "help omits review format"
+grep -Fq -- '--table' <("${CONFIG_RUNNER}" --help) || fail "help omits table view"
+grep -Fq -- '--json' <("${CONFIG_RUNNER}" --help) || fail "help omits JSON view"
+grep -Fq -- '--log FILE' <("${CONFIG_RUNNER}" --help) || fail "help omits matching-group JSON log"
 grep -Fq -- '--device-order MODE' <("${CONFIG_RUNNER}" --help) || fail "help omits device ordering policy"
 grep -Fq -- 'default: zfspool' <("${CONFIG_RUNNER}" --help) || fail "help omits storage-specific pool default"
 grep -Fq -- '--matching-drives-only' <("${CONFIG_RUNNER}" --help) || fail "help omits matching-drive mode"

@@ -363,11 +363,20 @@ To review a ZFS stripe, request the topology and exactly one workload profile:
   --matching-drives-only \
   --workload-profile mix \
   --dataset bay24/data \
-  --mountpoint /media/24BAY
+  --mountpoint /media/24BAY \
+  --table \
+  --log ./matching-groups.json
 ```
 
 ZFS pool names must begin with a letter. A digit-leading name such as `24BAY`
 stops configuration with a warning; the mountpoint may still be `/media/24BAY`.
+The default matching-group view is a table showing each group's grade, disk
+count, per-disk size, model, transport, media, raw capacity, and blocked count.
+After choosing a group, review the indexed member table before selecting
+`all` or a subset. Use `--json` for the full pretty-printed review instead.
+`--log FILE` independently saves that full JSON review with private permissions;
+choose a new filename for each run. The older `--review-format` flag remains
+available for existing commands.
 
 Choose a displayed matching group, then select `all` or a subset such as
 `[1,5,7]`. The selection must contain at least two exact-size members. Record
