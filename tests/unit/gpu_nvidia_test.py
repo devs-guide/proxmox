@@ -260,7 +260,7 @@ class NvidiaRunnerTests(unittest.TestCase):
         delegate=self.root/'delegate.sh'
         delegate.write_text('printf "%s\\n" "$@" > "${PROXMOX_NVIDIA_ROOT}/delegate.args"\n')
         env=dict(self.env, PROXMOX_NVIDIA_SOURCE_ONLY='1')
-        script='source "$1"; PASSTHROUGH_RUNNER="$2"; passthrough.runner() { :; }; parse --blacklist --yes --allow-host-display-loss; ownership'
+        script='source "$1"; TMP_ROOT="${PROXMOX_NVIDIA_ROOT}/scratch"; mkdir -p "$TMP_ROOT"; PASSTHROUGH_RUNNER="$2"; passthrough.runner() { :; }; parse --blacklist --yes --allow-host-display-loss; ownership'
         p=subprocess.run(['bash','-c',script,'bash',str(RUNNER),str(delegate)],env=env,capture_output=True,text=True)
         self.assertEqual(p.returncode,0,p.stdout+p.stderr)
         args=(self.root/'delegate.args').read_text().splitlines()

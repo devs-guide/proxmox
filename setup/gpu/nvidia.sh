@@ -142,6 +142,7 @@ record() {
   done
   log "result=${RESULT}"
   if [[ "${ACTION}" == check || "${DRY_RUN}" == 1 ]]; then return; fi
+  [[ -n "${TMP_ROOT}" && -d "${TMP_ROOT}" ]] || die 'Result recording requires an initialized private working directory'
   install -d -m 0755 "${FACTS_DIR}"
   jq -n --arg state "${RESULT}" --arg target "${TARGET}" --arg kernel "${KERNEL}" --argjson devices "${devices}" --argjson packages "${versions}" \
     '{schema_version:1,state:$state,target:$target,kernel:$kernel,devices:$devices,packages:$packages}' > "${TMP_ROOT}/result.json"
