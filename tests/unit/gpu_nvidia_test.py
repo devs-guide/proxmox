@@ -394,6 +394,7 @@ class NvidiaRunnerTests(unittest.TestCase):
         self.run_runner(success=False, MODCONFIG='blacklist nvidia\n')
         self.run_runner(success=False, MODCONFIG='install nvidia /bin/false')
         self.run_runner(success=False, MODCONFIG='options vfio-pci ids=10de:2204')
+        self.run_runner(success=False, MODCONFIG='options vfio_pci ids=10DE:2204:10DE:1340')
         self.gpu().joinpath('driver_override').write_text('vfio-pci\n')
         self.run_runner(success=False)
         self.gpu().joinpath('driver_override').unlink()

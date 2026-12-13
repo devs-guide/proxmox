@@ -97,7 +97,7 @@ native.guard() {
     token="$(driver "${bdf}")"
     case "${token}" in nvidia|nouveau|unbound) ;; *) die "gpu=${bdf} has unexpected owner ${token}" ;; esac
     pci="$(cat "${SYSFS_ROOT}/bus/pci/devices/${bdf}/device")"
-    if printf '%s\n' "${ids}" | tr ',\n' '  ' | awk -v id="10de:${pci#0x}" '{for(i=1;i<=NF;i++) if(tolower($i)==id) found=1} END {exit !found}'; then
+    if printf '%s\n' "${ids}" | tr ',\n' '  ' | awk -v id="10de:${pci#0x}" '{for(i=1;i<=NF;i++) {split($i,fields,":"); if(tolower(fields[1] ":" fields[2])==id) found=1}} END {exit !found}'; then
       die "gpu=${bdf} has persistent VFIO IDs; reconcile its owning workflow first"
     fi
     [[ ! -s "${SYSFS_ROOT}/bus/pci/devices/${bdf}/driver_override" ]] \
