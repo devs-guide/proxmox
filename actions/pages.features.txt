@@ -31,6 +31,4 @@ docs/setup/lxc/0.0.7.change-ledger.tsv|docs/setup/lxc/0.0.7.change-ledger.tsv|fe
 docs/development/feature-authoring.md|docs/development/feature-authoring.md|feature
 setup/gpu/inventory.sh|setup/gpu/inventory.sh|feature
 setup/gpu/dependencies.sh|setup/gpu/dependencies.sh|feature
-setup/gpu/intel.sh|setup/gpu/intel.sh|feature
-setup/gpu/amd.sh|setup/gpu/amd.sh|feature
 docs/setup/gpu/shared.md|docs/setup/gpu/shared.md|plain

@@ -9,16 +9,12 @@ FEATURE_SUPPORT_FILES=(
   "setup/gpu/nvidia.catalog.json"
   "setup/gpu/nvidia.supported-gpus.json"
   "setup/gpu/bootstrap.sh"
-  "cli/gpu/host.py"
-  "cli/gpu/discovery.sh"
-  "setup/gpu/profiles.catalog.json"
+  "setup/gpu/inventory.sh"
+  "setup/gpu/dependencies.sh"
 )
 ACTION=setup
 TARGET=host
 TOOLS_ONLY=0
-GPU_PROFILE=monitor
-GPU_HOST_SAVE=0
-GPU_HOST_INVENTORY='{}'
 DRY_RUN=0
 YES=0
 DISPLAY_LOSS=0
@@ -53,20 +49,11 @@ need() { command -v "$1" >/dev/null 2>&1 || die "Required command missing: $1"; 
 cleanup() {
   local status=$?
   trap - EXIT
-  if ((GPU_HOST_SAVE == 1)); then
-    local shared_state="${RESULT}"
-    local -a changed=()
-    ((status == 0)) || shared_state=failed
-    if ((MUTATING == 1)) || { [[ -s "${TMP_ROOT}/dependencies.json" ]] && jq -e '.would_change == true' "${TMP_ROOT}/dependencies.json" >/dev/null; }; then changed=(--changed); fi
-    python3 "${SUPPORT_ROOT}/cli/gpu/host.py" finish --state "${shared_state}" --stage "${STAGE}" --error "${ERROR_MESSAGE}" "${changed[@]}" >/dev/null || {
-      printf '[setup.gpu.nvidia][error] Could not refresh shared GPU facts\n' >&2
-      ((status != 0)) || status=1
-    }
-  fi
   if ((status != 0)); then
     printf '[setup.gpu.nvidia][error] exit=%s stage=%s: %s\n' "${status}" "${STAGE}" "${ERROR_MESSAGE:-Native readiness was not established}" >&2
     if ((MUTATING == 1)); then
       RESULT=failed
+      if [[ "${STAGE}" == prerequisites ]]; then dependencies.result failed "${ERROR_MESSAGE:-NVIDIA prerequisites failed}" || true; fi
       record || true
       printf '[setup.gpu.nvidia][error] inspect %s; installation may be partial\n' "${RUN_LOG}" >&2
     fi
@@ -82,7 +69,6 @@ usage() {
   cat <<'EOF'
 Usage: setup/gpu/nvidia.sh [options]
   --tools-only                 Install nvtop only; preserve NVIDIA driver/NVML
-  --profile monitor|cuda       Monitoring by default; compute requires a reviewed compatible profile
   --dry-run                    Inspect and simulate without changing the system
   --check                      Read-only live driver/NVML readiness check
   --monitor                    Check readiness and open nvtop on the terminal
@@ -114,7 +100,6 @@ parse() {
       --restore-native) select.action restore-native; shift ;;
       --target) [[ -n "${2:-}" ]] || die '--target requires host or guest'; TARGET="$2"; shift 2 ;;
       --tools-only) TOOLS_ONLY=1; shift ;;
-      --profile) [[ -n "${2:-}" ]] || die '--profile requires monitor or cuda'; GPU_PROFILE="$2"; shift 2 ;;
       --dry-run) DRY_RUN=1; shift ;;
       --yes) YES=1; shift ;;
       --allow-host-display-loss) DISPLAY_LOSS=1; shift ;;
@@ -125,8 +110,6 @@ parse() {
     esac
   done
   case "${TARGET}" in host|guest) ;; *) die '--target requires host or guest' ;; esac
-  case "${GPU_PROFILE}" in monitor|cuda) ;; *) die '--profile requires monitor or cuda' ;; esac
-  [[ "${GPU_PROFILE}" == monitor || ( "${TARGET}" == host && "${TOOLS_ONLY}" == 0 && "${ACTION}" == setup ) ]] || die 'CUDA profile requires host setup without --tools-only'
   if [[ "${ACTION}" != setup && "${ACTION}" != check && "${ACTION}" != monitor ]]; then
     [[ "${TARGET}" == host && "${TOOLS_ONLY}" == 0 && "${DOCKER}" == 0 ]] || die 'Ownership actions require host mode without --tools-only or --docker'
     ((YES == 1 || DRY_RUN == 1)) || die 'Ownership changes require --yes'
@@ -140,53 +123,14 @@ parse() {
   [[ "${ACTION}" != blacklist ]] || ((DISPLAY_LOSS == 1)) || die '--blacklist requires --allow-host-display-loss'
 }
 
-platform() {
-  local os_id os_code virtualization version
-  need dpkg; need uname; need systemd-detect-virt
-  [[ "$(dpkg --print-architecture)" == amd64 ]] || die 'v1 requires amd64'
-  [[ -r "${ROOT_PREFIX}/etc/os-release" ]] || die 'Missing os-release'
-  os_id="$(. "${ROOT_PREFIX}/etc/os-release"; printf '%s' "${ID:-}")"
-  os_code="$(. "${ROOT_PREFIX}/etc/os-release"; printf '%s' "${VERSION_CODENAME:-}")"
-  [[ "${os_id}:${os_code}" == debian:trixie ]] || die 'v1 requires Debian 13/Trixie'
-  virtualization="$(systemd-detect-virt --container 2>/dev/null || true)"
-  [[ -z "${virtualization}" || "${virtualization}" == none ]] || die 'Run on the PVE host or inside the VM, not a container'
-  KERNEL="$(uname -r)"
-  if [[ "${TARGET}" == host ]]; then
-    need pveversion
-    version="$(pveversion)"
-    [[ "${version}" == pve-manager/9.* && "${KERNEL}" == *-pve ]] || die 'Host mode requires native PVE 9 and a running PVE kernel'
-    [[ "$(systemd-detect-virt --vm 2>/dev/null || true)" == none ]] || die 'Host mode requires a native PVE host'
-  else
-    virtualization="$(systemd-detect-virt --vm 2>/dev/null || true)"
-    [[ "${virtualization}" == kvm || "${virtualization}" == qemu ]] || die 'Guest mode requires a QEMU/KVM VM'
-    ! command -v pveversion >/dev/null 2>&1 || die 'Use host mode on a PVE installation'
-  fi
-  log "target=${TARGET} kernel=${KERNEL} debian=trixie"
-}
+platform() { nvidia.platform; }
 
-driver() {
-  local path="${SYSFS_ROOT}/bus/pci/devices/$1/driver"
-  if [[ -L "${path}" ]]; then basename "$(readlink "${path}")"; else printf 'unbound\n'; fi
-}
+driver() { nvidia.inventory.driver "$1"; }
 discover() {
-  local path vendor class bdf owner
-  GPUS=(); HOST_GPUS=(); VFIO_COUNT=0
-  if [[ "${TARGET}" == host && "${GPU_HOST_INVENTORY}" != '{}' ]]; then
-    while IFS= read -r bdf; do
-      GPUS+=("${bdf}"); owner="$(driver "${bdf}")"
-      if [[ "${owner}" == vfio-pci ]]; then VFIO_COUNT=$((VFIO_COUNT + 1)); else HOST_GPUS+=("${bdf}"); fi
-      log "gpu=${bdf} device=$(cat "${SYSFS_ROOT}/bus/pci/devices/${bdf}/device") driver=${owner}"
-    done < <(jq -r '.devices[] | select(.vendor == "nvidia") | .bdf' <<< "${GPU_HOST_INVENTORY}")
-    ((${#GPUS[@]} > 0)) || die 'No NVIDIA display/compute PCI devices found'
-    return
-  fi
-  for path in "${SYSFS_ROOT}"/bus/pci/devices/*; do
-    [[ -r "${path}/vendor" && -r "${path}/class" ]] || continue
-    vendor="$(cat "${path}/vendor")"; class="$(cat "${path}/class")"
-    [[ "${vendor}" == 0x10de && "${class}" == 0x03* ]] || continue
-    bdf="${path##*/}"; GPUS+=("${bdf}"); owner="$(driver "${bdf}")"
-    if [[ "${owner}" == vfio-pci ]]; then VFIO_COUNT=$((VFIO_COUNT + 1)); else HOST_GPUS+=("${bdf}"); fi
-    log "gpu=${bdf} device=$(cat "${path}/device") driver=${owner}"
+  local bdf
+  nvidia.inventory.scan
+  for bdf in "${GPUS[@]}"; do
+    log "gpu=${bdf} device=$(cat "${SYSFS_ROOT}/bus/pci/devices/${bdf}/device") driver=$(driver "${bdf}")"
   done
   ((${#GPUS[@]} > 0)) || die 'No NVIDIA display/compute PCI devices found'
 }
@@ -205,6 +149,7 @@ record() {
   done
   log "result=${RESULT} stage=${STAGE} kernel=${KERNEL} release=${DRIVER_VERSION:-unselected} flavor=${MODULE_FLAVOR:-unselected}"
   if [[ "${ACTION}" == check || "${ACTION}" == monitor || "${DRY_RUN}" == 1 ]]; then return; fi
+  if [[ "${TARGET}" == host ]]; then nvidia.inventory.collect; nvidia.inventory.save; fi
   [[ -n "${TMP_ROOT}" && -d "${TMP_ROOT}" ]] || die 'Result recording requires an initialized private working directory'
   install -d -m 0755 "${FACTS_DIR}"
   jq -n --arg state "${RESULT}" --arg stage "${STAGE}" --arg error "${ERROR_MESSAGE}" \
@@ -216,44 +161,6 @@ record() {
   mv -f "${FACTS_DIR}/result.json.new" "${FACTS_DIR}/result.json"
 }
 
-candidate() {
-  local value policy status
-  # Read all producer output. An early-exiting consumer can SIGPIPE apt-cache
-  # under pipefail and terminate setup before prerequisites are installed.
-  if policy="$(apt-cache policy "$1")"; then :; else
-    status=$?
-    die "APT candidate query failed for $1 (exit=${status})"
-  fi
-  value="$(awk '$1 == "Candidate:" && !found {value=$2; found=1} END {print value}' <<< "${policy}")"
-  [[ -n "${value}" && "${value}" != '(none)' ]] || die "No APT candidate for $1; repositories were not changed"
-  printf '%s\n' "${value}"
-}
-
-simulate() {
-  local plan
-  log "Checking APT installation plan: $*"
-  plan="$(apt-get -s --no-install-recommends install "$@")" || die 'APT simulation failed'
-  # Optional tooling must not remove any installed package on a PVE node.
-  if awk '$1 == "Remv" || $1 == "Purg" {found=1} END {exit !found}' <<< "${plan}"; then
-    die "APT proposes removals; refusing installation: ${plan}"
-  fi
-  if awk '$1 == "Inst" && ($2 ~ /^nvidia-.*(dkms|kernel)/ || $2 ~ /^(nvidia-smi|libnvidia-ml1)(:|$)/) {found=1} END {exit !found}' <<< "${plan}"; then
-    die 'APT would introduce packaged NVIDIA driver components into the vendor-managed stack'
-  fi
-  if ((TOOLS_ONLY == 1 || ${#HOST_GPUS[@]} == 0)); then
-    if awk '$1 == "Inst" && ($2 ~ /^nvidia-.*(dkms|kernel)/ || $2 ~ /^(linux|proxmox|pve)-(image|kernel|headers)/) {found=1} END {exit !found}' <<< "${plan}"; then
-      die 'Tools-only APT plan unexpectedly includes a kernel module or kernel/header package'
-    fi
-  fi
-  log "APT plan checked: $*"
-}
-packages.install() {
-  simulate "$@"
-  if ((DRY_RUN == 1)); then return; fi
-  if ! DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install "$@"; then
-    die 'APT failed; installed packages may be partial. No native-ready result was recorded'
-  fi
-}
 
 
 passthrough.runner() {
@@ -372,21 +279,23 @@ support.load() {
   # This file is part of the same declared, published feature dependency graph.
   source "${SUPPORT_ROOT}/${FEATURE_SUPPORT_FILES[0]}"
   source "${SUPPORT_ROOT}/setup/gpu/bootstrap.sh"
+  source "${SUPPORT_ROOT}/setup/gpu/inventory.sh"
+  source "${SUPPORT_ROOT}/setup/gpu/dependencies.sh"
 }
 
 main() {
   parse "$@"
-  platform
   TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/proxmox-nvidia.XXXXXX")"
-  if [[ "${ACTION}" == setup || "${ACTION}" == check || "${ACTION}" == monitor ]]; then support.load; fi
-  if [[ "${TARGET}" == host && ( "${ACTION}" == setup || "${ACTION}" == check || "${ACTION}" == monitor ) ]]; then
-    local readonly=1
-    [[ "${ACTION}" != setup || "${DRY_RUN}" != 0 ]] || readonly=0
-    gpu.bootstrap.tools "${readonly}" || die 'Shared GPU bootstrap tools are unavailable'
-    GPU_HOST_INVENTORY="$(python3 "${SUPPORT_ROOT}/cli/gpu/host.py" inventory --stdout)" || die 'Shared GPU discovery failed'
-  fi
-  need jq; need curl
+  support.load
+  platform
   discover
+  local readonly=1
+  if [[ "${ACTION}" == setup && "${DRY_RUN}" == 0 ]]; then
+    nvidia.lock
+    readonly=0
+  fi
+  nvidia.bootstrap_tools "${readonly}"
+  need jq; need curl
   ((DOCKER == 0)) || docker.guard
   if [[ "${ACTION}" == check || "${ACTION}" == monitor ]]; then
     compatibility.select
@@ -399,23 +308,6 @@ main() {
   [[ "$(id -u)" == 0 ]] || die 'Run from a root shell'
   need apt-get; need apt-cache
   if [[ "${ACTION}" != setup ]]; then ownership; return; fi
-  if ((DRY_RUN == 0)); then
-    need flock
-    mkdir -p "${ROOT_PREFIX}/run/lock" "${STATE_ROOT}"
-    exec 8>"${ROOT_PREFIX}/run/lock/proxmox-gpu-nvidia.lock"
-    flock -n 8 || die 'Another NVIDIA setup is active'
-    if [[ "${TARGET}" == host && -z "${PROXMOX_GPU_LOCK_FD:-}" ]]; then
-      exec 7>"${ROOT_PREFIX}/run/lock/proxmox-gpu.lock"
-      flock -n 7 || die 'Another GPU setup/dependency mutation is active'
-      export PROXMOX_GPU_LOCK_FD=7
-      exec 9>"${STATE_ROOT}/feature.lock"
-      flock -n 9 || die 'A GPU passthrough mutation is active'
-    elif [[ "${TARGET}" != host ]]; then
-      exec 9>"${STATE_ROOT}/feature.lock"
-      flock -n 9 || die 'A GPU passthrough mutation is active'
-    fi
-    [[ "${TARGET}" != host ]] || GPU_HOST_SAVE=1
-  fi
   setup.run
 }
 

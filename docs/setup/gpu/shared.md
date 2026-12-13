@@ -1,112 +1,79 @@
-# Host GPU inventory and dependencies
+# NVIDIA inventory and prerequisites
 
-These entrypoints prepare monitoring on a direct Proxmox VE 9 / Debian 13
-amd64 host. They discover hardware rather than assuming a model or PCI address.
-The NVIDIA baseline covers Pascal and newer devices present in its reviewed
-driver metadata. Unknown hardware remains visible in inventory.
+These entrypoints support NVIDIA driver installation and nvtop monitoring on a
+native Proxmox VE 9 / Debian 13 amd64 host. Pascal through Ampere is the current
+acceptance range; no particular GPU model or PCI address is a default.
 
-## Published commands
+## Commands
 
 Run from a root shell on the Proxmox host:
 
 ```bash
-# Save facts and print the same JSON.
+# Install missing prerequisites, the official NVIDIA driver, and nvtop.
+wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/nvidia.sh | bash
+
+# Collect NVIDIA facts and save /var/lib/proxmox-gpu/inventory.json.
 wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/inventory.sh | bash
 
-# Inventory without saving anything (also suitable for Ansible collection).
+# Collect facts without saving them.
 wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/inventory.sh | bash -s -- --stdout
 
-# Preview prerequisites for every eligible detected GPU.
+# Preview NVIDIA build/monitoring prerequisites without changes.
 wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/dependencies.sh | bash -s -- --dry-run
 
-# Install prerequisites; this command does not install a vendor driver.
+# Install prerequisites only; this does not install or load a GPU driver.
 wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/dependencies.sh | bash
-
-# Prepare the desired vendor's driver and monitoring.
-wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/nvidia.sh | bash
-wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/intel.sh | bash
-wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/amd.sh | bash
 ```
 
-`inventory.sh` accepts `--output PATH` instead of the standard save location.
-`dependencies.sh` accepts `--vendor all|nvidia|intel|amd` and
-`--profile monitor|cuda|rocm`; the defaults are `all` and `monitor`.
-Vendor entrypoints select their vendor. `--check` verifies without changes;
-`--dry-run` inspects and simulates using configured APT metadata without
-installing packages or saving facts. Intel/AMD `--monitor` checks readiness
-and opens nvtop on the controlling terminal. NVIDIA's existing `--monitor`,
-`--tools-only`, guest, Docker, and explicit ownership options remain available.
+`inventory.sh` also accepts `--output PATH`. Its schema-1 JSON records the
+platform and running kernel, NVIDIA PCI identities and bindings, visible NVIDIA
+device nodes, package versions, and the loaded NVIDIA module version. Collection
+does not require a working GPU driver and succeeds with an empty device list.
+Only NVIDIA devices are collected; VM configuration is not parsed.
 
-Missing Python 3, jq, and curl can be installed during default setup after a
-host boundary and APT simulation check. Inventory and read-only modes report
-missing tools instead. Install prerequisites first if the host lacks these tools.
-APT lists must be usable; a missing candidate is reported explicitly. The
-feature does not substitute another Debian release's repositories.
+`dependencies.sh --check` verifies prerequisites without installing packages or
+saving state. `--dry-run` uses existing APT metadata to describe and simulate
+missing packages. Both return a clear failure when prerequisites or matching
+package candidates are unavailable. Inventory never installs packages.
 
-## Saved facts
+Mutating setup can bootstrap missing jq/curl after platform validation and APT
+simulation. Native setup requires DKMS, compiler tools, headers matching the
+running PVE kernel, nvtop, and supporting runtime/helper packages. Installation
+verifies package status, the DKMS executable, and usable headers before any
+NVIDIA driver build. No Python framework or compute toolkit is required.
 
-The shared state directory is `/var/lib/proxmox-gpu/`:
+## Results and monitoring
 
-| File | Meaning |
-| --- | --- |
-| `inventory.json` | Schema 1, observation time, host/platform/kernel, sorted PCI devices, driver bindings, assignment evidence, device nodes, software versions, and independent driver/monitoring/compute observations. |
-| `dependencies.plan.json` | Selected vendor/profile/devices and packages, installed/candidate versions, reasons, and proposed actions. |
-| `dependencies.result.json` | Dependency installation/check outcome, stage, change status, and failure message. |
-| `result.json` | Vendor setup outcome, including NVIDIA reboot requirements and failures. |
+Inventory is saved atomically at `/var/lib/proxmox-gpu/inventory.json` for later
+Ansible collection. Dependency planning and outcomes are recorded beside it as
+`dependencies.plan.json` and `dependencies.result.json`. Saved JSON is evidence;
+it is never executable provisioning input. Read-only modes do not save facts.
+The existing `/var/lib/proxmox-gpu-nvidia/result.json` and driver logs remain.
 
-JSON writes use atomic replacement. New observations replace stale snapshots;
-setup never executes instructions from saved JSON. Ansible can collect facts
-with `slurp` or call the read-only inventory command and parse stdout as JSON.
-No Ansible provisioning is introduced by this feature. NVIDIA also preserves
-its existing `/var/lib/proxmox-gpu-nvidia/` results and installation evidence.
+The NVIDIA script retains its reviewed official R580 installer, hardware metadata
+and module-flavor selection, package reconciliation, and compile-before-Nouveau-
+suppression behavior. If a manual reboot is requested, reboot and rerun the same
+published NVIDIA command. Then verify monitoring with:
 
-Architecture is nullable. NVIDIA compute capability can identify its generation
-after the driver works; AMD KFD topology can identify a native `gfx` target.
-Unavailable authoritative probes remain unknown rather than guessing from the
-marketing name. Native monitoring does not depend on architecture enrichment.
+```bash
+wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/nvidia.sh | bash -s -- --check
+wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/nvidia.sh | bash -s -- --monitor
+```
 
-## Dependencies and compatibility
+`--monitor` requires a controlling terminal. `--tools-only` installs nvtop alone
+and does not establish driver/NVML readiness. Default setup preserves VFIO
+ownership and existing ownership guards; it never unbinds a live GPU or reboots.
 
-Monitoring installs nvtop and its required runtime/discovery dependencies.
-The official NVIDIA driver path additionally installs DKMS, compiler tools,
-and headers matching the running PVE kernel before compilation. Native
-Intel (`i915`/`xe`) and AMD (`amdgpu`) paths use the kernel's modules and PVE
-firmware; they do not require DKMS or a compute toolkit merely to run nvtop.
-Intel module selection follows the kernel's PCI alias and never enables
-force-probe. Existing AMD firmware repair retains targeted blob provenance.
+## Scope and validation
 
-CUDA and ROCm are explicit compute requests and include monitoring prerequisites.
-Compatibility requires a reviewed catalog entry for the GPU architecture, OS,
-running kernel, and working driver. The initial catalog contains **no accepted
-native PVE compute installation combinations**. Requests therefore return a
-clear unsupported result before package changes. In particular, Pascal/Volta
-cannot be assigned CUDA 13. Future reviewed entries pin exact userspace package
-versions available in configured repositories, preserve the host driver, and
-remain independent of monitor support. The catalog is checked into the same
-published dependency graph as the implementation.
+All active implementation helpers and catalogs remain under `setup/gpu/`.
+Intel/AMD setup, firmware repair, CUDA/ROCm profiles, and PCI assignment parser
+changes are outside this feature. The complete broader implementation is
+preserved on [feature/gpu-vendors-deferred](https://github.com/devs-guide/proxmox/tree/feature/gpu-vendors-deferred).
 
-All setup/dependency mutations share a lock and respect the passthrough lock.
-The new monitoring entrypoints preserve VFIO binding, VM assignments, and
-module suppression. Their inventory records excluded GPUs. The legacy
-`setup.gpu.amd.sh` URL retains its explicit historical takeover behavior; use
-the structured AMD URL above for monitoring without takeover.
-
-NVIDIA still verifies a build before preparing Nouveau suppression, requests a
-manual reboot, and resumes when the same published script is rerun. No script
-reboots automatically or unbinds a live device. A missing live interface is a
-readiness failure, not proof that rebooting will fix it. Successful interface
-checks should be followed by interactive nvtop verification: available metrics
-depend on hardware and driver support.
-
-## Acceptance
-
-Automation runs only in pinned Linux GitHub Actions. Local macOS validation and
-fixtures are prohibited. CI checks production parsers, mixed and unknown
-hardware, missing DKMS, package failures/conflicts, native Intel/AMD profiles,
-read-only modes, locking, idempotence, streamed dependencies, and publication.
-
-Human acceptance uses the published entrypoints on eligible supported hardware:
-compare saved facts to live PCI bindings, inspect the package plan, install the
-selected vendor, follow any manual reboot instruction, rerun `--check`, and
-open nvtop. No particular GPU model is an acceptance requirement. Real hardware
-and reboot acceptance are recorded separately from fixture results.
+Automated validation runs only in pinned Linux GitHub Actions. Never run the
+validators or fixtures on local macOS. CI covers the actual production scripts,
+missing DKMS, failed/incomplete installation, matching headers, APT failures,
+read-only behavior, streamed entrypoints, driver checks, and reboot/resume.
+Human acceptance uses the published script on supported hardware and confirms
+nvtop displays the eligible GPU. CI does not certify a real GPU/kernel build.

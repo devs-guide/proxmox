@@ -12,8 +12,90 @@ gpu.vendor_name() {
   esac
 }
 
-# shellcheck source=cli/gpu/discovery.sh
-source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/discovery.sh"
+gpu.inventory_vm_assignments() {
+  local slot="$1" qm_slot="${1#0000:}" config_file="" owner="" line="" assignments='[]'
+  [[ -d "${PVE_ROOT}/qemu-server" ]] || { printf '%s\n' "${assignments}"; return; }
+  shopt -s nullglob
+  for config_file in "${PVE_ROOT}/qemu-server/"*.conf; do
+    owner="$(basename "${config_file}" .conf)"
+    while IFS= read -r line; do
+      case "${line}" in
+        hostpci*:*"${slot}"*|hostpci*:*"${qm_slot}"*)
+          assignments="$(jq -c --arg vmid "${owner}" --arg value "${line}" \
+            '. + [{vmid:($vmid|tonumber),value:$value}]' <<< "${assignments}")"
+          ;;
+      esac
+    done < "${config_file}"
+  done
+  shopt -u nullglob
+  printf '%s\n' "${assignments}"
+}
+
+gpu.function_json() {
+  local bdf="$1" group="" driver="" subsystem_vendor="" subsystem_device="" numa=""
+  group="$(gpu.device_group "${bdf}" || true)"
+  driver="$(gpu.device_driver "${bdf}")"
+  subsystem_vendor="$(gpu.sysfs_value "${bdf}" subsystem_vendor '')"
+  subsystem_device="$(gpu.sysfs_value "${bdf}" subsystem_device '')"
+  numa="$(gpu.sysfs_value "${bdf}" numa_node '')"
+  jq -cn \
+    --arg bdf "${bdf}" \
+    --arg class "$(gpu.sysfs_value "${bdf}" class unknown)" \
+    --arg vendor "$(gpu.sysfs_value "${bdf}" vendor unknown)" \
+    --arg device "$(gpu.sysfs_value "${bdf}" device unknown)" \
+    --arg subsystem_vendor "${subsystem_vendor}" \
+    --arg subsystem_device "${subsystem_device}" \
+    --arg driver "${driver}" \
+    --arg iommu_group "${group}" \
+    --arg numa_node "${numa}" \
+    --arg boot_vga "$(gpu.sysfs_value "${bdf}" boot_vga 0)" \
+    --arg reset_supported "$([[ -e "${SYSFS_ROOT}/bus/pci/devices/${bdf}/reset" ]] && printf 1 || printf 0)" \
+    '{bdf:$bdf,class:$class,vendor_id:$vendor,device_id:$device,
+      subsystem_vendor_id:(if $subsystem_vendor=="" then null else $subsystem_vendor end),
+      subsystem_device_id:(if $subsystem_device=="" then null else $subsystem_device end),
+      driver:$driver,iommu_group:(if $iommu_group=="" then null else $iommu_group end),
+      numa_node:(if $numa_node=="" or $numa_node=="-1" then null else ($numa_node|tonumber) end),
+      boot_vga:($boot_vga=="1"),reset_supported:($reset_supported=="1")}'
+}
+
+gpu.capture_inventory() {
+  local path="" bdf="" class="" slot="" seen="" function_path="" function_bdf=""
+  local functions='[]' displays='[]' gpus='[]' assignments='[]'
+  local -a function_paths=()
+
+  shopt -s nullglob
+  for path in "${SYSFS_ROOT}/bus/pci/devices/"*; do
+    bdf="$(basename "${path}")"
+    class="$(gpu.sysfs_value "${bdf}" class unknown)"
+    [[ "${class}" == 0x03* ]] || continue
+    slot="${bdf%.*}"
+    [[ " ${seen} " != *" ${slot} "* ]] || continue
+    seen="${seen:+${seen} }${slot}"
+    function_paths=("${SYSFS_ROOT}/bus/pci/devices/${slot}."*)
+    functions='[]'
+    displays='[]'
+    while IFS= read -r function_path; do
+      [[ -n "${function_path}" ]] || continue
+      function_bdf="$(basename "${function_path}")"
+      functions="$(jq -c --argjson item "$(gpu.function_json "${function_bdf}")" \
+        '. + [$item]' <<< "${functions}")"
+      [[ "$(gpu.sysfs_value "${function_bdf}" class unknown)" == 0x03* ]] \
+        && displays="$(jq -c --arg bdf "${function_bdf}" '. + [$bdf]' <<< "${displays}")"
+    done < <(printf '%s\n' "${function_paths[@]}" | sort)
+    assignments="$(gpu.inventory_vm_assignments "${slot}")"
+    gpus="$(jq -c \
+      --arg slot "${slot}" \
+      --argjson display_bdfs "${displays}" \
+      --argjson functions "${functions}" \
+      --argjson vm_assignments "${assignments}" \
+      '. + [{slot:$slot,display_bdfs:$display_bdfs,functions:$functions,
+              boot_vga:($functions|any(.boot_vga)),
+              reset_supported:($functions|all(.reset_supported)),
+              vm_assignments:$vm_assignments}]' <<< "${gpus}")"
+  done
+  shopt -u nullglob
+  INVENTORY_JSON="$(jq -cn --argjson gpus "${gpus}" '{gpus:$gpus}')"
+}
 
 gpu.normalize_bdf() {
   local value=""

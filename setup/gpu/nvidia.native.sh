@@ -70,10 +70,6 @@ compatibility.select() {
 
 native.guard() {
   local configuration token bdf ids pci hosts
-  if [[ "${TARGET}" == host ]]; then
-    jq -e 'all(.devices[] | select(.vendor == "nvidia"); .driver == "vfio-pci" or (.assignment.vm_assignments | length == 0))' \
-      <<< "${GPU_HOST_INVENTORY}" >/dev/null || die 'A non-VFIO NVIDIA GPU is assigned in VM configuration; reconcile its owning workflow first'
-  fi
   need modprobe
   if [[ -e "${ROOT_PREFIX}/var/log/nvidia-installer.log" || -e "${ROOT_PREFIX}/usr/bin/nvidia-installer" ]]; then
     managed.valid || die 'Unmanaged NVIDIA .run installation; reconcile it before this runner takes ownership'
@@ -254,7 +250,7 @@ setup.run() {
   if ((TOOLS_ONLY == 1)) || ((${#HOST_GPUS[@]} == 0)); then
     # nvtop dynamically loads NVML. Do not overwrite a vendor driver's userspace
     # with Debian's older libraries just to install a monitoring application.
-    if [[ "${TARGET}" == host ]]; then host.dependencies --tools-only; else packages.install nvtop; fi
+    dependencies.install tools
     RESULT=tools-installed
     ((${#HOST_GPUS[@]} > 0)) || RESULT=vfio-owned
     log 'Monitoring application installed only; NVIDIA driver/NVML readiness is not established. Run default setup for native monitoring'
@@ -262,15 +258,13 @@ setup.run() {
   fi
   compatibility.select
   native.guard
-  if [[ "${TARGET}" == host && "${GPU_PROFILE}" != monitor ]]; then
-    host.dependencies --dry-run --profile "${GPU_PROFILE}"
-  fi
   # A missing prerequisite is an installation task, not a driver-readiness
   # failure. Do not invoke the DKMS-dependent check on a fresh host.
   if command -v dkms >/dev/null 2>&1 && native.check; then
     log 'Selected NVIDIA stack is already ready; no driver replacement required'
-    if [[ "${TARGET}" == host ]]; then host.dependencies --no-nvidia-build; else packages.install nvtop; fi
+    dependencies.install tools
     if ((DOCKER == 1)); then docker.configure; fi
+    STAGE=verification
     record; return
   fi
   if ! command -v dkms >/dev/null 2>&1; then
@@ -286,11 +280,7 @@ setup.run() {
   log 'Matching header candidate found'
   STAGE=package-planning
   packages.conflicts
-  if [[ "${TARGET}" == host ]]; then
-    host.dependencies --dry-run
-  else
-    simulate nvtop "${header}" build-essential dkms pkg-config libglvnd-dev
-  fi
+  dependencies.prepare build
   for bdf in "${HOST_GPUS[@]}"; do [[ "$(driver "${bdf}")" != nouveau ]] || nouveau=1; done
   if lsmod | awk '$1 == "nouveau" {found=1} END {exit !found}'; then nouveau=1; fi
   if ((DRY_RUN == 1)); then
@@ -302,11 +292,7 @@ setup.run() {
   log.begin
   STAGE=prerequisites
   log "Installing prerequisites, including dkms and ${header}"
-  if [[ "${TARGET}" == host ]]; then
-    host.dependencies
-  else
-    packages.install nvtop "${header}" build-essential dkms pkg-config libglvnd-dev
-  fi
+  dependencies.install build
   command -v dkms >/dev/null 2>&1 || die 'APT completed but the dkms executable is still missing'
   [[ "$(dpkg-query -W -f='${db:Status-Status}' dkms 2>/dev/null)" == installed ]] || die 'APT completed but the dkms package is not installed'
   log 'DKMS and build prerequisites installed; continuing with the NVIDIA driver'
@@ -358,13 +344,4 @@ setup.run() {
     RESULT=not-ready; record
     die 'Driver installation completed but live GPU monitoring failed; inspect retained logs and device outcomes'
   fi
-}
-
-host.dependencies() {
-  local -a options=(--vendor nvidia --profile "${GPU_PROFILE}")
-  local option dry=0
-  for option in "$@"; do [[ "${option}" != --dry-run ]] || dry=1; done
-  if ((DRY_RUN == 1 && dry == 0)); then options+=(--dry-run); fi
-  python3 "${SUPPORT_ROOT}/cli/gpu/host.py" dependencies "${options[@]}" "$@" > "${TMP_ROOT}/dependencies.json" \
-    || die 'Shared NVIDIA dependency resolution/installation failed; inspect the preceding diagnostic'
 }

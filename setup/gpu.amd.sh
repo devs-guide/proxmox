@@ -174,15 +174,7 @@ devices.discover() {
     class="$(sed -n '1p' "${device_path}/class")"
     [[ "${vendor}" == 0x1002 ]] || continue
     case "${class}" in
-      0x03*)
-        if [[ "${PROXMOX_AMDGPU_NATIVE_ONLY:-0}" == 1 ]]; then
-          case " ${PROXMOX_AMDGPU_SELECTED_BDFS:-} " in
-            *" $(basename "${device_path}") "*) ;;
-            *) continue ;;
-          esac
-        fi
-        AMD_DEVICES+=("$(basename "${device_path}")")
-        ;;
+      0x03*) AMD_DEVICES+=("$(basename "${device_path}")") ;;
     esac
   done
 
@@ -887,13 +879,7 @@ setup.run() {
   require.command modprobe
   require.command depmod
   require.command dpkg-query
-  if [[ "${PROXMOX_AMDGPU_NATIVE_ONLY:-0}" == 1 ]]; then
-    # The structured monitoring entrypoint selects eligible host devices and
-    # checks ownership. Never restore passthrough or remove a blacklist here.
-    blacklist.scan
-  else
-    native.takeover.inspect
-  fi
+  native.takeover.inspect
 
   module.available || repair_kernel=1
   package.installed pve-firmware || repair_firmware=1

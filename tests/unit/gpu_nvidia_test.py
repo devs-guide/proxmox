@@ -54,18 +54,15 @@ elif name == 'pveversion': out(env('PVE','pve-manager/9.3.1/fixture'))
 elif name == 'systemd-detect-virt': out(env('CONTAINER','none') if '--container' in args else env('VM','none'))
 elif name == 'dpkg-query':
     if 'binary:Package' in args[-1]:
-        if 'Version' in args[-1]:
-            base=['python3','jq','curl','ca-certificates','pciutils','kmod','nvtop']
-            if env('MISSING_NVTOP'): base.remove('nvtop')
-            build=['build-essential','pkg-config','libglvnd-dev','proxmox-headers-'+env('KERNEL','7.0.14-33-pve')]
-            if (root/'prerequisites').exists() or installed(): base+=build
-            if not (root/'dkms-missing').exists() or (root/'dkms-package').exists(): base+=['dkms']
-            out('\n'.join(p+'\tinstalled\t1.0-fixture' for p in base))
-        else: out(env('PACKAGE_ROWS','' if installed() else 'nvidia-smi\tinstalled\nlibnvidia-ml1\tinstalled'))
+        out(env('PACKAGE_ROWS','' if installed() else 'nvidia-smi\tinstalled\nlibnvidia-ml1\tinstalled'))
     elif 'Status-Status' in args[-2]:
-        if args[-1]!='dkms':
-            build=args[-1] in ('build-essential','pkg-config','libglvnd-dev') or args[-1].startswith('proxmox-headers-')
-            out('installed' if not build or (root/'prerequisites').exists() or installed() else 'not-installed'); sys.exit(0)
+        package=args[-1]
+        if package!='dkms':
+            ready=True
+            if package in ('build-essential','pkg-config','libglvnd-dev'): ready=(root/'prerequisites').exists() or installed()
+            if package.startswith(('proxmox-headers-','linux-headers-')): ready=(root/'lib/modules'/env('KERNEL','7.0.14-33-pve')/'build/Makefile').exists()
+            if package=='nvtop' and env('MISSING_NVTOP'): ready=(root/'nvtop-package').exists()
+            out('installed' if ready else 'not-installed'); sys.exit(0)
         if (root/'dkms-missing').exists() and not (root/'dkms-package').exists(): sys.exit(1)
         out('installed')
     else: out('3.2.0-1' if args[-1]=='nvtop' else ('' if installed() else '550.163.01-2'))
@@ -85,6 +82,7 @@ elif name == 'apt-get':
         if env('APT_FAIL') or ('purge' in args and env('REMOVE_FAIL')): sys.exit(12)
         if 'install' in args:
             put(root/'prerequisites','installed')
+            if 'nvtop' in args: put(root/'nvtop-package','installed')
             put(root/('lib/modules/'+env('KERNEL','7.0.14-33-pve')+'/build/Makefile'),'# fixture kernel headers\n')
             if 'dkms' in args and not env('SKIP_DKMS'):
                 shutil.copyfile(root/'bin/dkms.template',root/'bin/dkms')
@@ -119,9 +117,8 @@ elif name == 'curl':
     dest=pathlib.Path(args[args.index('-o')+1]); url=next(a for a in args if a.startswith('http'))
     if url.endswith('.run'):
         dest.write_bytes(b'wrong' if env('CHECKSUM_FAIL') else b'#!/bin/sh\nexec fake-extract "$@"\n')
-    elif '/setup/gpu/' in url or '/cli/gpu/' in url:
-        prefix='setup/gpu/' if '/setup/gpu/' in url else 'cli/gpu/'
-        relative=prefix+url.split('/'+prefix,1)[1]
+    elif '/setup/gpu/' in url:
+        relative='setup/gpu/'+url.split('/setup/gpu/',1)[1]
         shutil.copyfile(pathlib.Path(os.environ['FIXTURE_REPO'])/relative,dest)
     else: dest.write_text('toolkit-key')
 elif name == 'fake-extract':
@@ -158,11 +155,8 @@ class NvidiaRunnerTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.repo = self.root / 'repo'
         (self.repo / 'setup/gpu').mkdir(parents=True)
-        for name in ('nvidia.sh', 'nvidia.native.sh', 'nvidia.catalog.json', 'nvidia.supported-gpus.json', 'bootstrap.sh', 'profiles.catalog.json'):
+        for name in ('nvidia.sh', 'nvidia.native.sh', 'nvidia.catalog.json', 'nvidia.supported-gpus.json', 'bootstrap.sh', 'inventory.sh', 'dependencies.sh'):
             shutil.copyfile(ROOT / 'setup/gpu' / name, self.repo / 'setup/gpu' / name)
-        (self.repo / 'cli/gpu').mkdir(parents=True)
-        for name in ('host.py', 'discovery.sh'):
-            shutil.copyfile(ROOT / 'cli/gpu' / name, self.repo / 'cli/gpu' / name)
         catalog = json.loads((self.repo / 'setup/gpu/nvidia.catalog.json').read_text())
         catalog['releases'][0]['sha256'] = hashlib.sha256(ARCHIVE).hexdigest()
         (self.repo / 'setup/gpu/nvidia.catalog.json').write_text(json.dumps(catalog))
@@ -232,7 +226,7 @@ class NvidiaRunnerTests(unittest.TestCase):
         utilities.mkdir()
         for name in ('bash', 'sh', 'python3', 'dirname', 'basename', 'readlink', 'mkdir', 'cat', 'jq',
                      'awk', 'grep', 'tr', 'install', 'mktemp', 'rm', 'cp', 'mv',
-                     'date', 'sha256sum', 'sort', 'hostname'):
+                     'date', 'sha256sum', 'chmod'):
             executable = shutil.which(name)
             self.assertIsNotNone(executable, name)
             (utilities / name).symlink_to(executable)
@@ -290,9 +284,7 @@ class NvidiaRunnerTests(unittest.TestCase):
     def test_unexpected_exit_before_logging_reports_stage_and_status(self):
         output = self.run_runner(success=False, MODCONFIG_FAIL='1')
         self.assertIn('exit=37 stage=compatibility', output)
-        self.assertFalse((self.root / 'var/lib/proxmox-gpu-nvidia').exists())
-        shared = json.loads((self.root / 'var/lib/proxmox-gpu/result.json').read_text())
-        self.assertEqual(shared['state'], 'failed')
+        self.assertFalse((self.root / 'var').exists())
         self.assertFalse(self.mutations())
 
     def test_native_install_and_idempotent_rerun(self):
@@ -311,7 +303,6 @@ class NvidiaRunnerTests(unittest.TestCase):
     def test_tools_only_does_not_touch_driver_userspace_or_modules(self):
         self.run_runner('--tools-only')
         self.assertEqual(self.state()['state'], 'tools-installed')
-        # nvtop is already installed in this fixture; the shared resolver is a no-op.
         self.assertEqual(self.mutations(), [])
         self.assertFalse((self.root / 'installed').exists())
         self.ready()
@@ -397,7 +388,7 @@ class NvidiaRunnerTests(unittest.TestCase):
     def test_streamed_runner_fetches_declared_production_dependencies(self):
         self.run_runner('--dry-run', streamed=True)
         fetched = [c for c in self.commands() if c[0] == 'curl']
-        self.assertEqual(len(fetched), 7)
+        self.assertEqual(len(fetched), 6)
         self.assertTrue(any('/nvidia.native.sh' in ' '.join(c) for c in fetched))
         self.assertFalse(self.mutations())
 
@@ -632,7 +623,7 @@ class NvidiaRunnerTests(unittest.TestCase):
         delegate = self.root / 'delegate.sh'
         delegate.write_text('printf "%s\\n" "$@" > "${PROXMOX_NVIDIA_ROOT}/delegate.args"\n')
         env = dict(self.env, PROXMOX_NVIDIA_SOURCE_ONLY='1')
-        script = 'source "$1"; TMP_ROOT="${PROXMOX_NVIDIA_ROOT}/scratch"; mkdir -p "$TMP_ROOT"; PASSTHROUGH_RUNNER="$2"; passthrough.runner() { :; }; parse --blacklist --yes --allow-host-display-loss; ownership'
+        script = 'source "$1"; TMP_ROOT="${PROXMOX_NVIDIA_ROOT}/scratch"; mkdir -p "$TMP_ROOT"; support.load; PASSTHROUGH_RUNNER="$2"; passthrough.runner() { :; }; parse --blacklist --yes --allow-host-display-loss; ownership'
         p = subprocess.run(['bash', '-c', script, 'bash', str(self.runner), str(delegate)], env=env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         args = (self.root / 'delegate.args').read_text().splitlines()
