@@ -1,14 +1,15 @@
 # NVIDIA driver on Proxmox VE 9
 
 This headless installer targets amd64 Proxmox VE 9 hosts with Pascal or Ampere
-GPUs. It installs NVIDIA's proprietary driver 580.196.11 and registers the
-kernel module with DKMS. It provides `nvidia-smi` for checking GPU access.
+GPUs. It installs NVIDIA's proprietary driver 580.196.11 with DKMS and installs
+`nvtop` from Debian. NVIDIA's installer supplies `nvidia-smi` and NVML.
 
 ## Before installing
 
-Use a root shell during a maintenance window. The host needs access to its PVE
-package repositories for the running kernel's headers. On a UEFI system, this
-installer supports Secure Boot disabled.
+Use a root shell during a maintenance window with a working remote or
+out-of-band console. The host needs access to its PVE package repositories for
+the running kernel's headers. On a UEFI system, this installer supports Secure
+Boot disabled.
 
 If the host has Debian NVIDIA packages left from a previous installation,
 remove those packages through interactive APT first. For a host with only
@@ -16,25 +17,38 @@ remove those packages through interactive APT first. For a host with only
 `apt purge libnvidia-ml1:amd64 nvidia-alternative nvidia-smi`. Cancel if APT
 proposes removing unrelated packages.
 
-If Nouveau is loaded, create `/etc/modprobe.d/disable-nouveau.conf` with these
-two lines, run `update-initramfs -u -k "$(uname -r)"`, then reboot manually.
-[NVIDIA's Nouveau instructions](https://download.nvidia.com/XFree86/Linux-x86_64/580.196.11/README/commonproblems.html)
-explain the console and initramfs requirements.
-
-```text
-blacklist nouveau
-options nouveau modeset=0
-```
-
 ## Install and verify
 
 ```bash
 set -o pipefail
-wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/nvidia.sh | bash
+wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/nvidia.sh | bash -s -- --host
 ```
 
-Reboot manually after installation, then run `nvidia-smi`. Confirm that the
-expected GPUs and driver version appear. Running the same install command
-again skips installation when the pinned proprietary driver is loaded and
-`nvidia-smi` lists the GPUs. For an installation error, check
-`/var/log/nvidia-installer.log`.
+Omitting `--host` also selects host installation. If Nouveau is loaded, the
+script creates `/etc/modprobe.d/disable-nouveau.conf` with `blacklist nouveau`
+and `options nouveau modeset=0`, then updates the current kernel's initramfs.
+When it reports `reboot-required`, reboot into that kernel and rerun the same
+command. If Nouveau remains loaded, check the booted kernel and initramfs for
+configuration that explicitly loads the module.
+[NVIDIA Nouveau instructions](https://download.nvidia.com/XFree86/Linux-x86_64/580.196.11/README/commonproblems.html#interactionwiththenouveaudriver)
+
+Once the script reports that NVIDIA was installed, reboot manually and run
+`nvidia-smi` and `nvtop` on the Proxmox host. Confirm that both show the expected
+GPU. A rerun with a healthy driver installs `nvtop` if needed and skips the
+driver build. For an installation error, check `/var/log/nvidia-installer.log`.
+
+## Optional VFIO preparation
+
+Review the complete NVIDIA GPU inventory and the existing passthrough runbook
+before preparing all NVIDIA GPUs for VFIO. This action gives those GPUs to
+VFIO on the next boot and can remove host console output.
+[Proxmox GPU passthrough runbook](https://github.com/devs-guide/proxmox/blob/main/docs/setup/vm/gpu/pve-9.1.md#7-optional-blacklist-fallback)
+
+```bash
+set -o pipefail
+wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/nvidia.sh |
+  bash -s -- --host --blacklist --yes --allow-host-display-loss
+```
+
+Reboot manually after preparation. VM attachment and restoring host ownership
+use the existing VM GPU workflow.
