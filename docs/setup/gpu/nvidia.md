@@ -17,33 +17,117 @@ wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/nvidia.sh |
   bash -s -- --check
 ```
 
-Installs systemwide `nvtop`, `nvidia-smi`, and matching NVML libraries. Native
-setup adds matching running-kernel headers, Debian's regular NVIDIA DKMS driver,
-driver utilities, and CUDA runtime libraries. It does not install the CUDA
-development toolkit or change driver repositories. Only configured Debian
-driver sources are accepted; APT plans proposing removals are refused.
+Default setup installs **NVIDIA's official driver with DKMS**, plus `nvtop`.
+The reviewed catalog currently pins R580.196.11 and its SHA-256 checksum. It
+uses the official no-compat32 `.run` archive, not Debian's 550 driver or
+packages intended for another Debian release. APT supplies `nvtop`, matching
+running-kernel headers, DKMS, and compiler prerequisites. No CUDA development
+toolkit or Docker installation is needed for host monitoring.
 
-Debian's detector must recommend the regular `nvidia-driver` for each PCI ID.
-Unsupported/legacy/Tesla branches require separate review. Monitoring packages
-may already be installed when compatibility detection fails. Missing headers,
-foreign .run installations, unresolved blacklists, or driver overrides stop
-native setup. Enabled/unknown Secure Boot is refused: v1 does not enroll keys
-or disable Secure Boot. A failed DKMS/APT operation may leave partial package
-changes and never reports native readiness.
+### Hardware selection
 
-Dry-run performs discovery and APT simulation, not a driver build. Reboot
-manually when requested, then rerun setup and `--check`. No action unloads a
-live graphics module, live-unbinds VFIO devices, or reboots. Native readiness
-requires installed packages, DKMS for the running kernel, NVIDIA ownership,
-matching module/driver versions, and NVML visibility of every NVIDIA GPU.
-Successful setup records `/var/lib/proxmox-gpu-nvidia/result.json`; read-only
-checks always inspect live state and return nonzero when it is not native-ready.
+Pascal is the minimum supported architecture, not an expected GPU model.
+Every NVIDIA display/compute PCI function is discovered live. The runner
+matches PCI and subsystem identities against the unmodified `supported-gpus`
+metadata included in the verified NVIDIA archive. Marketing names and PCI
+addresses never decide eligibility. The same release may also support older
+hardware listed by NVIDIA; legacy branches and unknown identities are refused.
 
-For tools without kernel drivers, append `--tools-only`. Existing VFIO
-ownership makes the bare command preserve all GPU bindings and install tools
-only. APT recommends are disabled and tools-only plans adding kernel modules
-or kernel/header packages are refused. `nvtop` also supports AMD/Intel GPUs;
-host tools cannot monitor an NVIDIA GPU assigned fully to a VM.
+NVIDIA's `kernelopen` and `gsp_proprietary_supported` feature flags determine
+the common module flavor. Pascal/Volta require proprietary modules. Compatible
+mixed inventories use proprietary modules when necessary; newer-only
+inventories prefer NVIDIA's open modules. Blackwell requires open modules.
+The userspace NVIDIA driver and NVML remain NVIDIA's official components in
+both cases. An inventory requiring both mutually exclusive flavors is reported
+before driver changes. No device is silently disabled to make a plan fit.
+
+Devices already assigned through VFIO are reported as `assigned-elsewhere` and
+excluded from host monitoring. Other host devices can be installed/checked
+without changing those assignments, provided existing persistent passthrough
+policy does not conflict. A fully VFIO-owned inventory installs only `nvtop`.
+The runner does not change VFIO configuration, boot-kernel selection, or VM
+attachments.
+
+### Installation and reboot stages
+
+1. `--dry-run` reports inventory, selected release/flavor, exact conflicting
+   NVIDIA packages, required headers, and boot stages. It performs APT
+   simulation, not a driver build, and writes no persistent state.
+2. Default setup verifies the archive checksum, installs build prerequisites,
+   and compiles the modules in private temporary storage against the running
+   kernel. A build failure leaves Nouveau configuration unchanged.
+3. If Nouveau is loaded, setup writes its own Nouveau suppression file,
+   updates the current kernel's initramfs, and reports `reboot-required`.
+   **Reboot manually, then rerun the same default command.** No driver is
+   unloaded automatically and no unattended post-reboot service is installed.
+4. Once Nouveau is inactive, setup revalidates and purges only enumerated
+   conflicting NVIDIA packages, installs the official driver with DKMS,
+   updates the current kernel's initramfs, and checks live monitoring.
+
+Reconciliation refuses any unrelated package removals and never runs a broad
+purge, autoremove, distribution upgrade, or repository trust-policy change.
+Removing exact conflicting driver packages also removes their stale Debian
+module aliases. A missing header candidate, unsupported kernel build,
+unmanaged `.run` installation, foreign configuration, or unresolved NVIDIA
+blacklist stops setup. Enabled/unknown Secure Boot remains refused; this
+runner does not enroll signing keys or disable Secure Boot.
+
+A loaded NVIDIA driver is never replaced while it is running. If a selected
+stack is already healthy, setup only ensures `nvtop` is installed. If an
+existing loaded stack differs or is unhealthy, arrange a maintenance boot
+with NVIDIA unloaded before replacement. This prevents unexpected unloading
+or userspace replacement underneath active GPU workloads.
+
+`--tools-only` now installs only `nvtop`. It deliberately does not install,
+replace, or downgrade NVIDIA userspace libraries, including a managed vendor
+stack. Tools installation is not GPU readiness. Rerun default setup to install
+the driver needed for NVML monitoring.
+
+### Live checks and interactive monitoring
+
+After setup finishes:
+
+```bash
+set -o pipefail
+GPU_SCRIPT=https://devs-guide.github.io/proxmox/setup/gpu/nvidia.sh
+wget -qO- "$GPU_SCRIPT" | bash -s -- --check
+wget -qO- "$GPU_SCRIPT" | bash -s -- --monitor
+```
+
+`--check` validates the running kernel's exact DKMS installation, loaded and
+on-disk module versions, module flavor, NVIDIA device nodes, and NVML visibility
+of every compatible host-owned GPU. Available telemetry may be `N/A` when a
+GPU does not implement a metric. No specific GPU model is required.
+
+`--monitor` performs the same checks and starts `nvtop` through `/dev/tty` so
+streaming the script does not steal the application's terminal input. Run it
+in an interactive terminal; a noninteractive session receives a clear error.
+Checks and monitoring do not rewrite saved results.
+
+Schema-2 `/var/lib/proxmox-gpu-nvidia/result.json` records the installer revision,
+observation time, actual kernel, selected source/release/flavor, current stage,
+and individual device statuses. Schema-1 results are historical evidence only;
+no saved result establishes current readiness. Mutating attempts keep logs,
+the original package inventory, exact removal list, and boot configuration
+backups under private `run.*` directories in the same directory. A failed
+installation may leave partial package changes and is recorded as failed;
+never interpret it as a successful rollback or monitoring acceptance.
+
+The release catalog and vendor metadata are declared runner dependencies,
+published and validated with the same feature revision. To refresh a catalog,
+verify the official archive's SHA-256, extract its `supported-gpus` JSON
+unchanged, update the catalog checksum/release URL, and exercise the production
+runner's compatibility fixtures. Catalog entries are ordered newest reviewed
+first; selection requires one common flavor across the complete host inventory.
+Do not replace this with an unbounded `latest` download.
+
+### Human acceptance
+
+Use only the published commands above: dry-run, setup, manual reboot/rerun if
+requested, check, and monitor. Confirm live GPUs appear in `nvtop`, metrics
+refresh where supported, monitoring survives another reboot, and setup reruns
+without replacing a healthy driver. Record the actual hardware/kernel/release
+combination. One server's success does not certify every GPU or kernel.
 
 ## Full passthrough to a Docker VM
 

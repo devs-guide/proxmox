@@ -4,6 +4,11 @@ set -euo pipefail
 
 # Runner dependencies are published through their own manifest/declared graph.
 FEATURE_RUNNER_FILES=("setup/vm/gpu.sh")
+FEATURE_SUPPORT_FILES=(
+  "setup/gpu/nvidia.native.sh"
+  "setup/gpu/nvidia.catalog.json"
+  "setup/gpu/nvidia.supported-gpus.json"
+)
 ACTION=setup
 TARGET=host
 TOOLS_ONLY=0
@@ -23,11 +28,32 @@ GPUS=()
 VFIO_COUNT=0
 KERNEL=""
 RESULT=not-ready
+STAGE=discovery
+ERROR_MESSAGE=""
+INSTALLER_REVISION="2"
+HOST_GPUS=()
+DEVICE_REPORT='[]'
+SELECTED_RELEASE='{}'
+DRIVER_VERSION=""
+MODULE_FLAVOR=""
+SUPPORT_ROOT=""
+MUTATING=0
+RUN_LOG=""
 
 log() { printf '[setup.gpu.nvidia] %s\n' "$*"; }
-die() { printf '[setup.gpu.nvidia][error] %s\n' "$*" >&2; exit 1; }
+die() { ERROR_MESSAGE="$*"; RESULT=failed; printf '[setup.gpu.nvidia][error] stage=%s %s\n' "${STAGE}" "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "Required command missing: $1"; }
-cleanup() { [[ -z "${TMP_ROOT}" ]] || rm -rf -- "${TMP_ROOT}"; }
+cleanup() {
+  local status=$?
+  trap - EXIT
+  if ((status != 0 && MUTATING == 1)); then
+    RESULT=failed
+    record || true
+    printf '[setup.gpu.nvidia][error] stage=%s; inspect %s; installation may be partial\n' "${STAGE}" "${RUN_LOG}" >&2
+  fi
+  [[ -z "${TMP_ROOT}" ]] || rm -rf -- "${TMP_ROOT}"
+  exit "${status}"
+}
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -36,9 +62,10 @@ trap 'printf "[setup.gpu.nvidia][error] Operation failed; packages may be partia
 usage() {
   cat <<'EOF'
 Usage: setup/gpu/nvidia.sh [options]
-  --tools-only                 Install nvtop and NVIDIA userspace monitoring only
+  --tools-only                 Install nvtop only; preserve NVIDIA driver/NVML
   --dry-run                    Inspect and simulate without changing the system
-  --check                      Read-only native package/driver readiness check
+  --check                      Read-only live driver/NVML readiness check
+  --monitor                    Check readiness and open nvtop on the terminal
   --blacklist                  Delegate all-NVIDIA early VFIO preparation
   --unblacklist                Delegate NVIDIA-only managed host unprepare
   --restore-native             Unprepare managed NVIDIA VFIO state; reboot first
@@ -61,6 +88,7 @@ parse() {
   while (($#)); do
     case "$1" in
       --check) select.action check; shift ;;
+      --monitor) select.action monitor; shift ;;
       --blacklist) select.action blacklist; shift ;;
       --unblacklist) select.action unblacklist; shift ;;
       --restore-native) select.action restore-native; shift ;;
@@ -76,7 +104,7 @@ parse() {
     esac
   done
   case "${TARGET}" in host|guest) ;; *) die '--target requires host or guest' ;; esac
-  if [[ "${ACTION}" != setup && "${ACTION}" != check ]]; then
+  if [[ "${ACTION}" != setup && "${ACTION}" != check && "${ACTION}" != monitor ]]; then
     [[ "${TARGET}" == host && "${TOOLS_ONLY}" == 0 && "${DOCKER}" == 0 ]] || die 'Ownership actions require host mode without --tools-only or --docker'
     ((YES == 1 || DRY_RUN == 1)) || die 'Ownership changes require --yes'
   fi
@@ -85,6 +113,7 @@ parse() {
   if ((DOCKER == 1 && DRY_RUN == 0)) && [[ "${ACTION}" == setup ]]; then
     ((RESTART_DOCKER == 1)) || die '--docker requires explicit --restart-docker approval'
   fi
+  [[ "${ACTION}" != monitor || ( "${TOOLS_ONLY}" == 0 && "${DRY_RUN}" == 0 && "${DOCKER}" == 0 ) ]] || die '--monitor cannot combine with --tools-only, --dry-run or --docker'
   [[ "${ACTION}" != blacklist ]] || ((DISPLAY_LOSS == 1)) || die '--blacklist requires --allow-host-display-loss'
 }
 
@@ -118,35 +147,41 @@ driver() {
 }
 discover() {
   local path vendor class bdf owner
-  GPUS=(); VFIO_COUNT=0
+  GPUS=(); HOST_GPUS=(); VFIO_COUNT=0
   for path in "${SYSFS_ROOT}"/bus/pci/devices/*; do
     [[ -r "${path}/vendor" && -r "${path}/class" ]] || continue
     vendor="$(cat "${path}/vendor")"; class="$(cat "${path}/class")"
     [[ "${vendor}" == 0x10de && "${class}" == 0x03* ]] || continue
     bdf="${path##*/}"; GPUS+=("${bdf}"); owner="$(driver "${bdf}")"
-    [[ "${owner}" != vfio-pci ]] || VFIO_COUNT=$((VFIO_COUNT + 1))
+    if [[ "${owner}" == vfio-pci ]]; then VFIO_COUNT=$((VFIO_COUNT + 1)); else HOST_GPUS+=("${bdf}"); fi
     log "gpu=${bdf} device=$(cat "${path}/device") driver=${owner}"
   done
   ((${#GPUS[@]} > 0)) || die 'No NVIDIA display/compute PCI devices found'
 }
 
 record() {
-  local devices='[]' bdf versions package version
+  local devices='[]' bdf status versions='{}' package version
   for bdf in "${GPUS[@]}"; do
-    devices="$(jq -cn --argjson devices "${devices}" --arg bdf "${bdf}" --arg driver "$(driver "${bdf}")" '$devices + [{bdf:$bdf,driver:$driver}]')"
+    status="$(jq -r --arg bdf "${bdf}" '.[] | select(.bdf == $bdf) | .status' <<< "${DEVICE_REPORT}")"
+    [[ -n "${status}" ]] || status=unverified
+    [[ "$(driver "${bdf}")" != vfio-pci ]] || status=assigned-elsewhere
+    devices="$(jq -cn --argjson v "${devices}" --arg bdf "${bdf}" --arg driver "$(driver "${bdf}")" --arg status "${status}" '$v + [{bdf:$bdf,driver:$driver,status:$status}]')"
   done
-  versions='{}'
   for package in nvtop nvidia-smi libnvidia-ml1 nvidia-kernel-dkms; do
     version="$(dpkg-query -W -f='${Version}' "${package}" 2>/dev/null || true)"
     versions="$(jq -cn --argjson v "${versions}" --arg p "${package}" --arg value "${version}" '$v + {($p):$value}')"
   done
-  log "result=${RESULT}"
-  if [[ "${ACTION}" == check || "${DRY_RUN}" == 1 ]]; then return; fi
+  log "result=${RESULT} stage=${STAGE} kernel=${KERNEL} release=${DRIVER_VERSION:-unselected} flavor=${MODULE_FLAVOR:-unselected}"
+  if [[ "${ACTION}" == check || "${ACTION}" == monitor || "${DRY_RUN}" == 1 ]]; then return; fi
   [[ -n "${TMP_ROOT}" && -d "${TMP_ROOT}" ]] || die 'Result recording requires an initialized private working directory'
   install -d -m 0755 "${FACTS_DIR}"
-  jq -n --arg state "${RESULT}" --arg target "${TARGET}" --arg kernel "${KERNEL}" --argjson devices "${devices}" --argjson packages "${versions}" \
-    '{schema_version:1,state:$state,target:$target,kernel:$kernel,devices:$devices,packages:$packages}' > "${TMP_ROOT}/result.json"
-  install -m 0644 "${TMP_ROOT}/result.json" "${FACTS_DIR}/result.json"
+  jq -n --arg state "${RESULT}" --arg stage "${STAGE}" --arg error "${ERROR_MESSAGE}" \
+    --arg revision "${INSTALLER_REVISION}" --arg observed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --arg target "${TARGET}" --arg kernel "${KERNEL}" --arg release "${DRIVER_VERSION}" --arg flavor "${MODULE_FLAVOR}" \
+    --argjson devices "${devices}" --argjson packages "${versions}" \
+    '{schema_version:2,installer_revision:$revision,observed_at:$observed_at,state:$state,stage:$stage,error:$error,target:$target,kernel:$kernel,source:"nvidia-official-run",release:$release,module_flavor:$flavor,devices:$devices,packages:$packages}' > "${TMP_ROOT}/result.json"
+  install -m 0644 "${TMP_ROOT}/result.json" "${FACTS_DIR}/result.json.new"
+  mv -f "${FACTS_DIR}/result.json.new" "${FACTS_DIR}/result.json"
 }
 
 candidate() {
@@ -155,29 +190,18 @@ candidate() {
   [[ -n "${value}" && "${value}" != '(none)' ]] || die "No APT candidate for $1; repositories were not changed"
   printf '%s\n' "${value}"
 }
-driver.origin() {
-  local package="$1" version="$2" repositories sources source
-  # Match the candidate's index URL to APT's signed Release metadata. A
-  # configured third-party NVIDIA/CUDA repository must not silently win.
-  repositories="$(apt-cache policy | awk '
-    $1 ~ /^[0-9]+$/ && $2 ~ /^https?:/ {url=$2; next}
-    $1 == "release" && $0 ~ /(^|[ ,])o=Debian(-Security)?(,|$)/ {print url}')"
-  sources="$(apt-cache madison "${package}" | awk -F '|' -v v="${version}" '{gsub(/^[ \t]+|[ \t]+$/, "", $2); if ($2==v) {gsub(/^[ \t]+/, "", $3); split($3,a," "); print a[1]}}')"
-  [[ -n "${sources}" ]] || die "Cannot prove Debian origin for ${package}=${version}"
-  while IFS= read -r source; do
-    [[ -n "${source}" ]] || continue
-    printf '%s\n' "${repositories}" | awk -v url="${source}" '$0 == url {found=1} END {exit !found}' \
-      || die "Non-Debian origin for ${package}=${version}: ${source}"
-  done <<< "${sources}"
-}
+
 simulate() {
   local plan
   plan="$(apt-get -s --no-install-recommends install "$@")" || die 'APT simulation failed'
   # Optional tooling must not remove any installed package on a PVE node.
-  if awk '$1 == "Remv" {found=1} END {exit !found}' <<< "${plan}"; then
+  if awk '$1 == "Remv" || $1 == "Purg" {found=1} END {exit !found}' <<< "${plan}"; then
     die "APT proposes removals; refusing installation: ${plan}"
   fi
-  if ((TOOLS_ONLY == 1 || VFIO_COUNT > 0)); then
+  if awk '$1 == "Inst" && ($2 ~ /^nvidia-.*(dkms|kernel)/ || $2 ~ /^(nvidia-smi|libnvidia-ml1)(:|$)/) {found=1} END {exit !found}' <<< "${plan}"; then
+    die 'APT would introduce packaged NVIDIA driver components into the vendor-managed stack'
+  fi
+  if ((TOOLS_ONLY == 1 || ${#HOST_GPUS[@]} == 0)); then
     if awk '$1 == "Inst" && ($2 ~ /^nvidia-.*(dkms|kernel)/ || $2 ~ /^(linux|proxmox|pve)-(image|kernel|headers)/) {found=1} END {exit !found}' <<< "${plan}"; then
       die 'Tools-only APT plan unexpectedly includes a kernel module or kernel/header package'
     fi
@@ -192,81 +216,6 @@ packages.install() {
   fi
 }
 
-native.guard() {
-  local configuration token bdf
-  need modprobe
-  [[ ! -e "${ROOT_PREFIX}/var/log/nvidia-installer.log" ]] || die 'Foreign NVIDIA .run installation detected; reconcile it before using packaged drivers'
-  configuration="$(modprobe --showconfig)"
-  if awk '$1 == "options" && ($2 == "vfio-pci" || $2 == "vfio_pci") {for(i=3;i<=NF;i++) if ($i ~ /^ids=./) found=1} END {exit !found}' <<< "${configuration}"; then
-    die 'Persistent VFIO IDs are configured; reconcile their owning workflow before native installation'
-  fi
-  if [[ -r "${ROOT_PREFIX}/proc/cmdline" ]]; then
-    for token in $(cat "${ROOT_PREFIX}/proc/cmdline"); do
-      case "${token}" in
-        vfio-pci.ids=*|vfio_pci.ids=*) die 'Persistent VFIO kernel IDs are configured; restore the owning workflow first' ;;
-        module_blacklist=*|modprobe.blacklist=*|rd.driver.blacklist=*)
-          case ",${token#*=}," in *,nvidia,*|*,nvidia_current,*|*,nvidia-current,*) die 'NVIDIA is blacklisted on the kernel command line' ;; esac ;;
-      esac
-    done
-  fi
-  if awk '$1 == "blacklist" && $2 ~ /^nvidia([-_](current|drm|modeset|uvm|peermem))?([-_](drm|modeset|uvm|peermem))?$/ {found=1}
-    $1 == "install" && $2 ~ /^nvidia/ {
-      if ($3 ~ /(^|\/)modprobe$/ && $4 == "-i" && $5 ~ /^nvidia-current(-drm|-modeset|-uvm|-peermem)?$/) next
-      found=1
-    }
-    END {exit !found}' <<< "${configuration}"; then
-    die 'NVIDIA host-driver blacklist/install override found; use the owning passthrough workflow to restore it'
-  fi
-  if [[ "${TARGET}" == host && -e "${STATE_ROOT}/host.state" ]]; then
-    die 'Managed host preparation exists; explicitly --restore-native after detaching VMs, then reboot'
-  fi
-  for bdf in "${GPUS[@]}"; do
-    token="$(driver "${bdf}")"
-    case "${token}" in nvidia|nouveau|unbound) ;; *) die "GPU ${bdf} has unexpected owner ${token}" ;; esac
-    [[ ! -s "${SYSFS_ROOT}/bus/pci/devices/${bdf}/driver_override" ]] \
-      || [[ "$(cat "${SYSFS_ROOT}/bus/pci/devices/${bdf}/driver_override")" == '(null)' ]] \
-      || die "GPU ${bdf} has a driver_override; restore its owning configuration first"
-  done
-  if [[ -d "${SYSFS_ROOT}/firmware/efi" ]]; then
-    need mokutil
-    token="$(mokutil --sb-state)" || die 'Cannot establish Secure Boot state'
-    [[ "${token}" == *'SecureBoot disabled'* ]] || die 'Secure Boot is enabled or unknown; arrange trusted DKMS signing before native installation (v1 does not enroll keys)'
-  fi
-}
-
-module.version() {
-  modinfo -k "${KERNEL}" -F version nvidia-current 2>/dev/null \
-    || modinfo -k "${KERNEL}" -F version nvidia 2>/dev/null
-}
-dkms.ready() {
-  dkms status -k "${KERNEL}" | awk -F: '/^nvidia(-current)?\// && $NF ~ /installed/ {found=1} END {exit !found}'
-}
-native.check() {
-  local bdf pci rest found rows versions modules_version package
-  need nvtop; need nvidia-smi; need modinfo; need dkms
-  for package in nvtop nvidia-smi libnvidia-ml1 nvidia-kernel-dkms; do
-    [[ "$(dpkg-query -W -f='${db:Status-Status}' "${package}" 2>/dev/null)" == installed ]] || return 4
-  done
-  dkms.ready || return 4
-  for bdf in "${GPUS[@]}"; do
-    [[ "$(driver "${bdf}")" == nvidia ]] || { log "gpu=${bdf} is not native-ready"; return 4; }
-  done
-  rows="$(nvidia-smi --query-gpu=pci.bus_id,driver_version,name,temperature.gpu,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits)" || return 4
-  [[ -n "${rows}" ]] || return 4
-  for bdf in "${GPUS[@]}"; do
-    found=0
-    while IFS=, read -r pci rest; do
-      pci="$(printf '%s' "${pci}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
-      [[ "${pci: -12}" != "${bdf}" ]] || found=1
-    done <<< "${rows}"
-    ((found == 1)) || { log "NVML did not report ${bdf}"; return 4; }
-  done
-  modules_version="$(module.version)" || return 4
-  versions="$(printf '%s\n' "${rows}" | awk -F, '{gsub(/^[ \t]+|[ \t]+$/, "", $2);print $2}' | sort -u)"
-  [[ "${versions}" == "${modules_version}" ]] || { log 'Loaded/userspace/module driver versions differ; reboot or repair required'; return 4; }
-  log "NVML: ${rows}"
-  RESULT=native-ready
-}
 
 passthrough.runner() {
   local local_root="" destination
@@ -361,75 +310,44 @@ docker.configure() {
   docker info --format '{{json .Runtimes}}' | jq -e 'has("nvidia")' >/dev/null || die 'Docker NVIDIA runtime verification failed'
 }
 
-setup.run() {
-  local smi_version header driver_version detector bdf device native_packages=()
-  if ((TOOLS_ONLY == 0 && VFIO_COUNT == 0)); then native.guard; fi
-  if ((VFIO_COUNT > 0)); then log 'VFIO ownership preserved; monitoring tools cannot access assigned GPUs on this host'; fi
-  smi_version="$(candidate nvidia-smi)"
-  driver.origin nvidia-smi "${smi_version}"
-  driver.origin libnvidia-ml1 "${smi_version}"
-  # Resolve and simulate the complete native plan before applying any packages.
-  if ((TOOLS_ONLY == 0 && VFIO_COUNT == 0)); then
-    if [[ "${TARGET}" == host ]]; then header="proxmox-headers-${KERNEL}"; else header="linux-headers-${KERNEL}"; fi
-    candidate "${header}" >/dev/null
-    driver_version="$(candidate nvidia-kernel-dkms)"
-    [[ "${driver_version}" == "${smi_version}" ]] || die 'NVIDIA DKMS and userspace candidates must match exactly'
-    driver.origin nvidia-kernel-dkms "${driver_version}"
-    driver.origin nvidia-driver-bin "${driver_version}"
-    driver.origin libcuda1 "${driver_version}"
-    driver.origin firmware-nvidia-gsp "${driver_version}"
-    native_packages=("${header}" "nvidia-kernel-dkms=${driver_version}" "nvidia-driver-bin=${driver_version}" "libcuda1=${driver_version}" "firmware-nvidia-gsp=${driver_version}" nvidia-modprobe dkms nvidia-detect)
-    simulate nvtop "nvidia-smi=${smi_version}" "libnvidia-ml1=${smi_version}" "${native_packages[@]}"
+support.load() {
+  local local_root="" relative destination
+  if [[ -n "${SCRIPT_SOURCE}" && -f "${SCRIPT_SOURCE}" ]]; then
+    local_root="$(cd "$(dirname "${SCRIPT_SOURCE}")/../.." && pwd)"
   fi
-  packages.install nvtop "nvidia-smi=${smi_version}" "libnvidia-ml1=${smi_version}"
-  if ((TOOLS_ONLY == 1 || VFIO_COUNT > 0)); then
-    RESULT=tools-installed
-    ((VFIO_COUNT == 0)) || RESULT=vfio-owned
-    record; return
-  fi
-  if ((DRY_RUN == 1)); then
-    log 'dry-run: GPU support will be checked with Debian nvidia-detect before driver installation; DKMS build and reboot readiness are not yet proven'
-    if ((DOCKER == 1)); then docker.configure; fi
-    return
-  fi
-  packages.install nvidia-detect
-  # The detector reports a recommendation per PCI ID. Only the regular Debian
-  # driver is supported in v1; legacy/Tesla branches require a separate review.
-  for bdf in "${GPUS[@]}"; do
-    device="$(cat "${SYSFS_ROOT}/bus/pci/devices/${bdf}/device")"
-    detector="$(LC_ALL=C nvidia-detect "10de:${device#0x}")" || die "GPU compatibility detection failed for ${bdf}"
-    printf '%s\n' "${detector}"
-    printf '%s\n' "${detector}" | awk '$1 == "nvidia-driver" && NF == 1 {found=1} END {exit !found}' \
-      || die "${bdf} is not recommended for the regular Debian nvidia-driver; monitoring tools remain installed"
-  done
-  packages.install "${native_packages[@]}"
-  dkms.ready || die "DKMS did not install NVIDIA for ${KERNEL}; inspect its build log before retrying"
-  module.version >/dev/null || die 'NVIDIA module unavailable after installation'
-  # Never replace a live nouveau/NVIDIA module. Loading an unbound device is safe.
-  if ! lsmod | awk '$1 == "nouveau" {found=1} END {exit !found}'; then modprobe nvidia || true; fi
-  if native.check; then
-    if ((DOCKER == 1)); then docker.configure; fi
+  if [[ -n "${local_root}" && -s "${local_root}/${FEATURE_SUPPORT_FILES[0]}" ]]; then
+    SUPPORT_ROOT="${local_root}"
   else
-    RESULT=reboot-required
-    log 'Driver installed but not native-ready in this boot; reboot manually and rerun setup/--check. Docker configuration is deferred.'
+    SUPPORT_ROOT="${TMP_ROOT}/support"
+    for relative in "${FEATURE_SUPPORT_FILES[@]}"; do
+      destination="${SUPPORT_ROOT}/${relative}"
+      mkdir -p "$(dirname "${destination}")"
+      curl -fsSL "${PAGES_BASE_URL}/${relative}" -o "${destination}" || die "Cannot download ${relative}"
+      [[ -s "${destination}" ]] || die "Empty dependency ${relative}"
+    done
   fi
-  record
+  # This file is part of the same declared, published feature dependency graph.
+  source "${SUPPORT_ROOT}/${FEATURE_SUPPORT_FILES[0]}"
 }
 
 main() {
   parse "$@"
   platform
   discover
+  need curl
+  TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/proxmox-nvidia.XXXXXX")"
   ((DOCKER == 0)) || docker.guard
-  if [[ "${ACTION}" == check ]]; then
-    if ((VFIO_COUNT > 0)); then RESULT=vfio-owned; record; return 4; fi
-    native.check || return "$?"
+  if [[ "${ACTION}" == setup || "${ACTION}" == check || "${ACTION}" == monitor ]]; then support.load; fi
+  if [[ "${ACTION}" == check || "${ACTION}" == monitor ]]; then
+    compatibility.select
+    if ! native.check; then RESULT=not-ready; record; return 4; fi
     ((DOCKER == 0)) || docker.configure
-    record; return
+    record
+    if [[ "${ACTION}" == monitor ]]; then monitor.run; fi
+    return
   fi
   [[ "$(id -u)" == 0 ]] || die 'Run from a root shell'
-  need apt-get; need apt-cache; need curl
-  TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/proxmox-nvidia.XXXXXX")"
+  need apt-get; need apt-cache
   if [[ "${ACTION}" != setup ]]; then ownership; return; fi
   if ((DRY_RUN == 0)); then
     need flock

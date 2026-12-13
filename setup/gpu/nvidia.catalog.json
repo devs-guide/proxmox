@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "releases": [
+    {
+      "version": "580.196.11",
+      "branch": 580,
+      "url": "https://download.nvidia.com/XFree86/Linux-x86_64/580.196.11/NVIDIA-Linux-x86_64-580.196.11-no-compat32.run",
+      "sha256": "cb77267538bfc7823ff14fb1a7834a91e541d8568c93b2ab7ead63f8f7ddea5d",
+      "supported_gpus": "setup/gpu/nvidia.supported-gpus.json",
+      "supported_gpus_sha256": "f8d43b150af4c2de345023994312f06d3bf4d94b70d800112056b34d82ba785e"
+    }
+  ]
+}
