@@ -426,6 +426,15 @@ check_feature_manifest() {
     if [[ "${policy}" == feature ]]; then
       check_setup_feature_refs "${source}"
       check_setup_cli_refs "${source}"
+      # Runner-to-runner dependencies retain structured public paths and
+      # must themselves be registered with their complete dependency graph.
+      read.runner.array "${WORKDIR}/${source}" "FEATURE_RUNNER_FILES" "0" || true
+      for runner_ref in "${RUNNER_ARRAY_REFS[@]}"; do
+        if ! awk -F '|' -v ref="${runner_ref}" '$1==ref && $2==ref && $3=="feature" {found=1} END {exit !found}' "${manifest}"; then
+          echo "[validate.pages][error] unregistered runner dependency: ${source} -> ${runner_ref}"
+          rc=1
+        fi
+      done
     elif [[ "${policy}" != plain ]]; then
       echo "[validate.pages][error] invalid dependency policy for ${source}: ${policy}"
       rc=1

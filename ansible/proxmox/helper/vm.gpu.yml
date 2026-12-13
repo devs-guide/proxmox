@@ -669,6 +669,12 @@
                       blacklist nvidia_drm
                       blacklist nvidia_modeset
                       blacklist nvidia_uvm
+                      blacklist nvidia_peermem
+                      blacklist nvidia_current
+                      blacklist nvidia_current_drm
+                      blacklist nvidia_current_modeset
+                      blacklist nvidia_current_uvm
+                      blacklist nvidia_current_peermem
                       blacklist nvidiafb
                       {% endif %}
                   when: gpu_request.requested_features.blacklist_host_drivers | bool

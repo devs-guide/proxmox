@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+bash -n "${ROOT}/setup/gpu/nvidia.sh"
+grep -Fqx 'setup/gpu/nvidia.sh|setup/gpu/nvidia.sh|feature' "${ROOT}/actions/pages.features.txt"
+grep -Fqx 'docs/setup/gpu/nvidia.md|docs/setup/gpu/nvidia.md|plain' "${ROOT}/actions/pages.features.txt"
+[[ ! -e "${ROOT}/setup/gpu/blacklist.sh" && ! -e "${ROOT}/setup/gpu/amd.sh" ]]
+[[ -s "${ROOT}/setup/gpu.amd.sh" ]]
+python3 "${ROOT}/tests/unit/gpu_nvidia_test.py"
+printf '[validate.gpu.nvidia][ok] NVIDIA runner and structured publication contracts passed\n'
