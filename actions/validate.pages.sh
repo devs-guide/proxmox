@@ -566,29 +566,43 @@ check_playlist_refs() {
     fi
   fi
 
-  while IFS= read -r playbook_ref; do
-    [[ -n "${playbook_ref}" ]] || continue
-    [[ "${playbook_ref}" =~ ^[[:space:]]*# ]] && continue
-    if [[ ! -f "${WORKDIR}/ansible/release/$(dirname "${playlist_path##ansible/release/}")/${playbook_ref}" && ! -f "${WORKDIR}/ansible/${playbook_ref}" ]]; then
-      echo "[validate.pages][error] playlist entry missing locally: ${playlist_path} -> ${playbook_ref}"
-      rc=1
-      continue
-    fi
+  # Exercise the runner's URL resolution and dependency handling, without
+  # executing Ansible or preparing the host. Separate routing logic here hid
+  # failures in the published bootstrap even when every artifact existed.
+  local pages_base="${BASE_URL}"
+  local release_dir
+  release_dir="$(basename "$(dirname "${playlist_path}")")"
+  local runner_status=0
+  (
+    set -e
+    log() { echo "[validate.pages] $*"; }
+    log.error() { echo "[validate.pages][error] $*" >&2; }
+    source "${WORKDIR}/bootstrap/release.common.sh"
+    PAGES_BASE_URL="${pages_base}"
+    BASE_URL="${pages_base}/ansible/release/${release_dir}"
+    DEBIAN_BASE_URL="${pages_base}/ansible/debian"
+    DELL_BASE_URL="${pages_base}/ansible/dell"
+    TMP_DIR="${TMPDIR}/playlist-runtime/${release_dir}"
+    PLAYLIST_PATH="${tmp_playlist}"
+    MERGED_GROUP_VARS_PATH="${TMP_DIR}/unused-vars.yml"
+    RELEASE_LABEL="${release_dir}"
 
-    local remote_playbook="ansible/${playbook_ref}"
-    if [[ ! "${playbook_ref}" == debian/* && ! "${playbook_ref}" == proxmox/* ]]; then
-      local release_dir
-      release_dir="$(basename "$(dirname "${playlist_path}")")"
-      remote_playbook="ansible/release/${release_dir}/${playbook_ref}"
-    fi
-
-    local tmp_playbook="${TMPDIR}/${remote_playbook}"
-    if ! fetch_artifact "${remote_playbook}" "${tmp_playbook}"; then
-      echo "[validate.pages][error] failed to fetch referenced playbook ${BASE_URL}/${remote_playbook}"
-      rc=1
-      continue
-    fi
-  done < <(sed 's/[[:space:]]*$//' "${WORKDIR}/${playlist_path}" | grep -vE '^[[:space:]]*(#|$)')
+    wget() {
+      [[ "$#" == 3 && "$1" == -qO && "$3" == "${pages_base}/"* ]] || return 1
+      local remote_path="${3#${pages_base}/}"
+      [[ -s "${WORKDIR}/${remote_path}" ]] || {
+        log.error "playlist source missing: ${remote_path}"
+        return 1
+      }
+      BASE_URL="${pages_base}" fetch_artifact "${remote_path}" "$2"
+    }
+    ansible.runtime.run() { :; }
+    run.playlist
+  ) || runner_status=$?
+  if [[ "${runner_status}" != 0 ]]; then
+    echo "[validate.pages][error] bootstrap playlist download failed: ${playlist_path}"
+    rc=1
+  fi
 }
 
 if ! is.true "${VALIDATE_PAGES_GRAPH_ONLY}"; then

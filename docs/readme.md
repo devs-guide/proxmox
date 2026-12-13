@@ -50,6 +50,12 @@ pve-manager minor. It validates PVE 9 and Trixie before applying repositories,
 safe upgrades, packages, users, SSH, security services, sysctl, power, logging,
 and certificates. It prints BOOTSTRAP COMPLETE only after the playlist finishes.
 
+If a playbook download fails, the earlier successful plays remain applied.
+After the published download issue is corrected, rerun the entry command;
+it starts the playlist from the beginning. Require a zero exit status and
+BOOTSTRAP COMPLETE before proceeding to post-bootstrap verification. Reruns
+also reapply the credential policy described below.
+
 Credential defaults are deliberately LAN-oriented:
 
 - app:app

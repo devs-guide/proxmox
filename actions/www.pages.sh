@@ -241,7 +241,7 @@ load.release.playbook.refs() {
   [[ -f "${playlist_file}" ]] || return 0
 
   mapfile -t _release_items < <(
-    sed 's/[[:space:]]*$//' "${playlist_file}" | grep -vE '^[[:space:]]*(#|$)'
+    sed -E 's/^[[:space:]]*#[[:space:]]*dependency:[[:space:]]*//; s/[[:space:]]*$//' "${playlist_file}" | grep -vE '^[[:space:]]*(#|$)'
   )
 
   local playbook_ref
