@@ -483,6 +483,18 @@ class Host:
                 raise Failure('Cannot select a supported native Intel module for ' + device['bdf'] + '; force-probe is not enabled', 4)
             modules.update(supported)
         self.stage = 'native-repair'
+        firmware = self.intel_missing_firmware()
+        if firmware:
+            self.simulate(['pve-firmware'], reinstall=True)
+            if dry_run:
+                log('dry-run: would repair PVE firmware for: ' + ', '.join(firmware))
+            else:
+                run(['apt-get', '-y', '--no-install-recommends', 'install', '--reinstall', 'pve-firmware'])
+                self.changed = True
+                remaining = self.intel_missing_firmware()
+                if remaining:
+                    raise Failure('PVE firmware repair did not supply required Intel blobs: ' + ', '.join(remaining)
+                                  + '. No conflicting Debian firmware package was installed', 4)
         missing = [module for module in sorted(modules)
                    if not run(['modinfo', '-k', self.kernel, '-F', 'filename', module], required=False)]
         if missing:
@@ -507,6 +519,26 @@ class Host:
             run(['udevadm', 'settle'])
         if self.changed:
             run(['update-initramfs', '-u', '-k', self.kernel])
+
+    def intel_missing_firmware(self):
+        if not shutil.which('journalctl'):
+            return []
+        journal = run(['journalctl', '-k', '-b', '--no-pager'], required=False)
+        missing = set()
+        for line in journal.splitlines():
+            if not any(word in line.lower() for word in ('failed', 'enoent', 'error -2')):
+                continue
+            for token in line.split():
+                token = token.strip('"\'(),:;')
+                if not token.startswith(('i915/', 'xe/')):
+                    continue
+                path = Path(token)
+                if '..' in path.parts or not re.fullmatch(r'[A-Za-z0-9._+/-]+', token):
+                    raise Failure('Unsafe Intel firmware path reported by kernel: ' + token)
+                target = self.root / 'lib/firmware' / token
+                if not any(Path(str(target) + extension).exists() for extension in ('', '.zst', '.xz')):
+                    missing.add(token)
+        return sorted(missing)
 
     def native(self, vendor, profile='monitor', dry_run=False, check=False, monitor=False):
         self.inventory()

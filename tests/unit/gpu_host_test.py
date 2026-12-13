@@ -62,6 +62,8 @@ elif name=='apt-get':
             package,_,version=value.partition('=')
             if package==env('SKIP_PACKAGE'): continue
             data[package]=version or '1.0'
+            if package=='pve-firmware' and env('FIRMWARE_PATH') and not env('SKIP_FIRMWARE'):
+                put(root/'lib/firmware'/env('FIRMWARE_PATH'),'fixture firmware')
             if package.startswith('proxmox-headers-'): put(root/'lib/modules'/env('KERNEL','7.0.14-33-pve')/'build/Makefile','# headers')
             if package=='dkms' and not env('NO_DKMS_EXECUTABLE'):
                 shutil.copyfile(root/'bin/dkms.template',root/'bin/dkms');(root/'bin/dkms').chmod(0o755)
@@ -76,7 +78,8 @@ elif name=='modinfo':
     if env('MISSING_MODULE') and not (root/'module-fixed').exists(): sys.exit(1)
     print('/lib/modules/fixture/'+args[-1]+'.ko')
 elif name=='depmod': put(root/'module-fixed','yes')
-elif name in ('update-initramfs','udevadm','journalctl'): pass
+elif name=='journalctl': print(env('JOURNAL'))
+elif name in ('update-initramfs','udevadm'): pass
 elif name=='nvidia-smi':
     if env('SMI_FAIL'): sys.exit(1)
     if 'compute_cap' in ' '.join(args): print(env('CAPS'))
@@ -281,6 +284,24 @@ class HostTests(unittest.TestCase):
         self.call('intel',MISSING_MODULE='1')
         installs=[c for c in self.commands() if c[0]=='apt-get' and '--reinstall' in c and '-s' not in c]
         self.assertEqual(installs,[['apt-get','-y','--no-install-recommends','install','--reinstall','proxmox-kernel-7.0.14-33-pve']])
+
+    def test_intel_repairs_missing_blob_even_when_pve_firmware_is_installed(self):
+        self.gpu()
+        # Preinstalled package, missing file: package presence alone is insufficient.
+        data=json.loads((self.root/'packages.json').read_text());data['pve-firmware']='1.0'
+        (self.root/'packages.json').write_text(json.dumps(data))
+        self.call('intel',JOURNAL='i915 Direct firmware load for i915/fixture.bin failed with error -2',
+                  FIRMWARE_PATH='i915/fixture.bin')
+        self.assertTrue((self.root/'lib/firmware/i915/fixture.bin').exists())
+        self.assertTrue(any(c[0]=='apt-get' and '--reinstall' in c and 'pve-firmware' in c and '-s' not in c for c in self.commands()))
+
+    def test_intel_missing_blob_dry_run_and_unsatisfied_repair(self):
+        self.gpu()
+        journal='i915 Direct firmware load for i915/fixture.bin failed with error -2'
+        self.call('intel','--dry-run',JOURNAL=journal)
+        self.assertFalse(self.mutations())
+        self.call('intel',code=4,JOURNAL=journal,SKIP_FIRMWARE='1')
+        self.assertFalse(any('firmware-intel-graphics' in c for c in self.commands()))
 
     def test_native_ownership_guard_blocks_blacklist_and_override(self):
         path=self.gpu()
