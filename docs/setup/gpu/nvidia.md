@@ -202,3 +202,5 @@ this feature to the guarded Pages test channel.
 are reserved for another sprint. They are not created or published here.
 Existing AMD files and URLs stay in place. The NVIDIA feature uses the
 structured URL above, with no flat alias.
+
+Host discovery and prerequisites now use the [shared GPU layer](https://devs-guide.github.io/proxmox/docs/setup/gpu/shared.md), which saves `/var/lib/proxmox-gpu/inventory.json` for future Ansible collection. The existing NVIDIA result remains available.

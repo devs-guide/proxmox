@@ -260,3 +260,5 @@ commit:
 10. Attach one physical GPU to one stopped Q35 VM and test its guest driver.
 11. Stop and start the guest, detach, unprepare, reboot, and confirm amdgpu and
    temperature readings return.
+
+Shared GPU host inventory, dependencies, and native NVIDIA/Intel/AMD monitoring: [GPU setup guide](https://devs-guide.github.io/proxmox/docs/setup/gpu/shared.md).

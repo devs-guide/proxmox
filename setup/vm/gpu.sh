@@ -15,6 +15,7 @@ FEATURE_RUNTIME_FILES=(
 FEATURE_CLI_FILES=(
   "gpu/platform.sh"
   "gpu/inventory.sh"
+  "gpu/discovery.sh"
   "gpu/common.sh"
   "gpu/inspect.sh"
   "gpu/apply.sh"

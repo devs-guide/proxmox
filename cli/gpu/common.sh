@@ -286,23 +286,6 @@ gpu.require_commands() {
   done
 }
 
-gpu.sysfs_value() {
-  local bdf="$1" name="$2" fallback="${3:-}"
-  local path="${SYSFS_ROOT}/bus/pci/devices/${bdf}/${name}"
-  if [[ -r "${path}" ]]; then tr -d '\n' < "${path}"; else printf '%s\n' "${fallback}"; fi
-}
-
-gpu.device_driver() {
-  local link="${SYSFS_ROOT}/bus/pci/devices/$1/driver"
-  if [[ -L "${link}" ]]; then basename "$(readlink "${link}")"; else printf 'unbound\n'; fi
-}
-
-gpu.device_group() {
-  local link="${SYSFS_ROOT}/bus/pci/devices/$1/iommu_group"
-  [[ -L "${link}" ]] || return 1
-  basename "$(readlink "${link}")"
-}
-
 gpu.state_value() {
   local key="$1" file="$2"
   [[ -r "${file}" ]] || return 1

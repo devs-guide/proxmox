@@ -54,8 +54,17 @@ elif name == 'pveversion': out(env('PVE','pve-manager/9.3.1/fixture'))
 elif name == 'systemd-detect-virt': out(env('CONTAINER','none') if '--container' in args else env('VM','none'))
 elif name == 'dpkg-query':
     if 'binary:Package' in args[-1]:
-        out(env('PACKAGE_ROWS','' if installed() else 'nvidia-smi\tinstalled\nlibnvidia-ml1\tinstalled'))
-    elif args[-1]=='dkms' and 'Status-Status' in args[-2]:
+        if 'Version' in args[-1]:
+            base=['python3','jq','curl','ca-certificates','pciutils','kmod','nvtop']
+            build=['build-essential','pkg-config','libglvnd-dev','proxmox-headers-'+env('KERNEL','7.0.14-33-pve')]
+            if (root/'prerequisites').exists() or installed(): base+=build
+            if not (root/'dkms-missing').exists() or (root/'dkms-package').exists(): base+=['dkms']
+            out('\n'.join(p+'\tinstalled\t1.0-fixture' for p in base))
+        else: out(env('PACKAGE_ROWS','' if installed() else 'nvidia-smi\tinstalled\nlibnvidia-ml1\tinstalled'))
+    elif 'Status-Status' in args[-2]:
+        if args[-1]!='dkms':
+            build=args[-1] in ('build-essential','pkg-config','libglvnd-dev') or args[-1].startswith('proxmox-headers-')
+            out('installed' if not build or (root/'prerequisites').exists() or installed() else 'not-installed'); sys.exit(0)
         if (root/'dkms-missing').exists() and not (root/'dkms-package').exists(): sys.exit(1)
         out('installed')
     else: out('3.2.0-1' if args[-1]=='nvtop' else ('' if installed() else '550.163.01-2'))
@@ -74,6 +83,7 @@ elif name == 'apt-get':
     else:
         if env('APT_FAIL') or ('purge' in args and env('REMOVE_FAIL')): sys.exit(12)
         if 'install' in args:
+            put(root/'prerequisites','installed')
             put(root/('lib/modules/'+env('KERNEL','7.0.14-33-pve')+'/build/Makefile'),'# fixture kernel headers\n')
             if 'dkms' in args and not env('SKIP_DKMS'):
                 shutil.copyfile(root/'bin/dkms.template',root/'bin/dkms')
@@ -108,8 +118,9 @@ elif name == 'curl':
     dest=pathlib.Path(args[args.index('-o')+1]); url=next(a for a in args if a.startswith('http'))
     if url.endswith('.run'):
         dest.write_bytes(b'wrong' if env('CHECKSUM_FAIL') else b'#!/bin/sh\nexec fake-extract "$@"\n')
-    elif '/setup/gpu/' in url:
-        relative='setup/gpu/'+url.split('/setup/gpu/',1)[1]
+    elif '/setup/gpu/' in url or '/cli/gpu/' in url:
+        prefix='setup/gpu/' if '/setup/gpu/' in url else 'cli/gpu/'
+        relative=prefix+url.split('/'+prefix,1)[1]
         shutil.copyfile(pathlib.Path(os.environ['FIXTURE_REPO'])/relative,dest)
     else: dest.write_text('toolkit-key')
 elif name == 'fake-extract':
@@ -146,8 +157,11 @@ class NvidiaRunnerTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.repo = self.root / 'repo'
         (self.repo / 'setup/gpu').mkdir(parents=True)
-        for name in ('nvidia.sh', 'nvidia.native.sh', 'nvidia.catalog.json', 'nvidia.supported-gpus.json'):
+        for name in ('nvidia.sh', 'nvidia.native.sh', 'nvidia.catalog.json', 'nvidia.supported-gpus.json', 'bootstrap.sh', 'profiles.catalog.json'):
             shutil.copyfile(ROOT / 'setup/gpu' / name, self.repo / 'setup/gpu' / name)
+        (self.repo / 'cli/gpu').mkdir(parents=True)
+        for name in ('host.py', 'discovery.sh'):
+            shutil.copyfile(ROOT / 'cli/gpu' / name, self.repo / 'cli/gpu' / name)
         catalog = json.loads((self.repo / 'setup/gpu/nvidia.catalog.json').read_text())
         catalog['releases'][0]['sha256'] = hashlib.sha256(ARCHIVE).hexdigest()
         (self.repo / 'setup/gpu/nvidia.catalog.json').write_text(json.dumps(catalog))
@@ -217,7 +231,7 @@ class NvidiaRunnerTests(unittest.TestCase):
         utilities.mkdir()
         for name in ('bash', 'sh', 'python3', 'dirname', 'basename', 'readlink', 'mkdir', 'cat', 'jq',
                      'awk', 'grep', 'tr', 'install', 'mktemp', 'rm', 'cp', 'mv',
-                     'date', 'sha256sum'):
+                     'date', 'sha256sum', 'sort', 'hostname'):
             executable = shutil.which(name)
             self.assertIsNotNone(executable, name)
             (utilities / name).symlink_to(executable)

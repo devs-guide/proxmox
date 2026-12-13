@@ -242,3 +242,5 @@ wget -qO- https://devs-guide.github.io/proxmox/cli/rsync/fetch.sh | \
   bash -s -- --action inspect --remote-host 10.0.0.11 \
     --remote-path /backup/vzdump-qemu-200-date.vma.zst
 ```
+
+Shared GPU host inventory, dependencies, and native NVIDIA/Intel/AMD monitoring: [GPU setup guide](https://devs-guide.github.io/proxmox/docs/setup/gpu/shared.md).
