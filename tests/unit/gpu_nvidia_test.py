@@ -215,7 +215,7 @@ class NvidiaRunnerTests(unittest.TestCase):
         (self.root / 'dkms-missing').write_text('absent')
         utilities = self.root / 'utilities'
         utilities.mkdir()
-        for name in ('bash', 'sh', 'python3', 'dirname', 'basename', 'cat', 'jq',
+        for name in ('bash', 'sh', 'python3', 'dirname', 'basename', 'readlink', 'mkdir', 'cat', 'jq',
                      'awk', 'grep', 'tr', 'install', 'mktemp', 'rm', 'cp', 'mv',
                      'date', 'sha256sum'):
             executable = shutil.which(name)
