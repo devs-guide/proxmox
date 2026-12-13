@@ -37,6 +37,11 @@ not a claim that every successive run is slower. Queue time is excluded.
 Validator durations below come from timestamped wrapper boundaries; nested
 fixtures do not yet have individual timers. Log-line counts are approximate.
 
+Deployment is a separate measurement: the publication dispatch repeats the
+full validation, and GitHub Pages also has its own build/deployment queue. A
+queued Pages deployment failed with "try again later" during this session;
+that delay is not test execution and cannot be fixed by hiding test output.
+
 ## What currently runs on each qualifying validation
 
 `.github/workflows/www.pages.yml` runs release and runtime validators, then
@@ -128,6 +133,10 @@ duplicate invocations, not distinct regression cases.
   behavior suites. Derive affected files from a reliable change base and the
   existing runner dependency declarations/publication manifest; keep an
   explicit reviewed suite-to-feature mapping rather than filename guesses.
+- Resolve reverse dependents of the files that changed. Do not select every
+  unchanged dependency's implementation suite merely because a changed runner
+  calls it. For example, an edited VM helper can affect NVIDIA callers, while
+  an NVIDIA-only edit does not itself change the VM helper implementation.
 - Changes to shared bootstrap/runtime/helpers, group variables, publication
   wiring, CI orchestration, or unknown dependencies select the full suite.
   Missing change-base information also selects the full suite. Deletions and
