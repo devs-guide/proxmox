@@ -51,9 +51,9 @@ cleanup() {
   trap - EXIT
   if ((status != 0)); then
     printf '[setup.gpu.nvidia][error] exit=%s stage=%s: %s\n' "${status}" "${STAGE}" "${ERROR_MESSAGE:-Native readiness was not established}" >&2
+    if [[ "${STAGE}" == prerequisites ]]; then dependencies.result failed "${ERROR_MESSAGE:-NVIDIA prerequisites failed}" || true; fi
     if ((MUTATING == 1)); then
       RESULT=failed
-      if [[ "${STAGE}" == prerequisites ]]; then dependencies.result failed "${ERROR_MESSAGE:-NVIDIA prerequisites failed}" || true; fi
       record || true
       printf '[setup.gpu.nvidia][error] inspect %s; installation may be partial\n' "${RUN_LOG}" >&2
     fi

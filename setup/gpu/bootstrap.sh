@@ -166,4 +166,3 @@ nvidia.platform() {
   fi
   log "target=${TARGET} kernel=${KERNEL} debian=trixie"
 }
-

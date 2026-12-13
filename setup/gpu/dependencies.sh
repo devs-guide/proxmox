@@ -97,8 +97,8 @@ dependencies.install() {
   nvidia.atomic_json "${NV_DEPENDENCY_PLAN}" "${ROOT_PREFIX}/var/lib/proxmox-gpu/dependencies.plan.json"
   if ((${#NV_DEPENDENCY_MISSING[@]} > 0)); then
     log "Installing NVIDIA prerequisites: ${NV_DEPENDENCY_MISSING[*]}"
-    NV_DEPENDENCY_CHANGED=1
     packages.install "${NV_DEPENDENCY_MISSING[@]}"
+    NV_DEPENDENCY_CHANGED=1
   fi
   dependencies.verify "${mode}"
   dependencies.result ready
