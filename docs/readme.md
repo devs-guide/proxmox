@@ -20,7 +20,7 @@ required on the Proxmox server.
 | 9.1.sh | PVE 9.x/Trixie setup, packages, and baseline hardening | Mutating | Publish from Pages |
 | 6.4.sh | Legacy PVE 6.4/Buster bootstrap | Mutating | Published |
 | setup.gpu.amd.sh | PVE 9 native AMDGPU repair, check, and blacklist | Mutating | Published |
-| setup/gpu/nvidia.sh | NVIDIA monitoring, native setup, and VFIO adapter | Mixed | Unreleased feature; hardware acceptance pending |
+| setup/gpu/nvidia.sh | Proprietary NVIDIA driver for Pascal and Ampere on PVE 9 | Mutating | Unreleased feature; hardware acceptance pending |
 | setup/temperature.sh | GPU temperature dispatcher with bounded runtime resume | Transient | Published |
 | setup/temperature/gpu.sh | Direct GPU driver/hwmon temperature gate | Transient | Published |
 | setup/vm/gpu.sh | GPU inventory and reviewed passthrough workflow | Mixed | Publish with complete closure |
@@ -125,11 +125,11 @@ Node and Codex are installed under `/usr/local/lib/nvm` with system command
 symlinks. The runners verify `root`, `app`, `agent`, and `proxmox` login
 shells. Authenticate and configure Codex separately from each account.
 
-## AMDGPU host setup
+## NVIDIA driver on Proxmox VE 9
 
-For NVIDIA, use the optional [NVIDIA host and Docker VM guide](setup/gpu/nvidia.md).
-Its structured entrypoint is `setup/gpu/nvidia.sh`. The future shared blacklist
-runner and AMD move under `setup/gpu/` are outside this sprint.
+See the [NVIDIA install guide](setup/gpu/nvidia.md) for Pascal and Ampere.
+
+## AMDGPU host setup
 
 ~~~bash
 set -o pipefail

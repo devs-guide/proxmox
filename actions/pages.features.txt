@@ -14,7 +14,7 @@ setup/vm/restore.sh|setup/vm/restore.sh|feature
 setup/storage/zfs.sh|setup/storage/zfs.sh|feature
 setup/storage/zpool.config.sh|setup/storage/zpool.config.sh|feature
 setup/gpu.amd.sh|setup.gpu.amd.sh|plain
-setup/gpu/nvidia.sh|setup/gpu/nvidia.sh|feature
+setup/gpu/nvidia.sh|setup/gpu/nvidia.sh|plain
 docs/setup/gpu/nvidia.md|docs/setup/gpu/nvidia.md|plain
 setup/temperature.sh|setup/temperature.sh|plain
 setup/temperature/gpu.sh|setup/temperature/gpu.sh|feature
@@ -29,6 +29,3 @@ docs/setup/lxc/networking.md|docs/setup/lxc/networking.md|feature
 docs/setup/lxc/human.acceptance.md|docs/setup/lxc/human.acceptance.md|feature
 docs/setup/lxc/0.0.7.change-ledger.tsv|docs/setup/lxc/0.0.7.change-ledger.tsv|feature
 docs/development/feature-authoring.md|docs/development/feature-authoring.md|feature
-setup/gpu/inventory.sh|setup/gpu/inventory.sh|feature
-setup/gpu/dependencies.sh|setup/gpu/dependencies.sh|feature
-docs/setup/gpu/shared.md|docs/setup/gpu/shared.md|plain

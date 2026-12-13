@@ -29,18 +29,15 @@ wget -qO- https://devs-guide.github.io/proxmox/9.1.sh |
 
 See the [ordered bootstrap and entrypoint guide](docs/readme.md).
 
-## NVIDIA monitoring and passthrough (unreleased feature)
+## NVIDIA driver on Proxmox VE 9
+
+Read the [NVIDIA install guide](docs/setup/gpu/nvidia.md) before installing the
+proprietary driver for a Pascal or Ampere GPU.
 
 ~~~bash
 set -o pipefail
 wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/nvidia.sh | bash
 ~~~
-
-Optional systemwide nvtop, nvidia-smi, native NVIDIA driver setup, and explicit
-blacklist/recovery options. Existing VFIO ownership is preserved by default.
-See the [NVIDIA host and Docker VM guide](docs/setup/gpu/nvidia.md) before use.
-The future `setup/gpu/blacklist.sh` and `setup/gpu/amd.sh` extraction belongs
-to another sprint; existing AMD entrypoints remain in place.
 
 ## AMDGPU Host Setup
 
