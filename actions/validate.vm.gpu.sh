@@ -99,6 +99,16 @@ if grep -En 'SETUP_VM_GPU_RUNNER|feature/vm/gpu.*branches' "${ROOT}/actions/www.
 fi
 ok "GPU runner, helpers, and playbooks use the generic publication graph"
 
+# These two invocations must stop in the streamed argument parser.
+for confirmation in --yes --allow-host-display-loss; do
+  if output="$(bash -s -- --host --blacklist "${confirmation}" < "${ROOT}/setup/gpu/nvidia.sh" 2>&1)"; then
+    fail "NVIDIA blacklist accepted only ${confirmation}"
+  fi
+  [[ "${output}" == '[setup.gpu.nvidia][error] --blacklist requires --host --yes --allow-host-display-loss' ]] ||
+    fail "NVIDIA blacklist did not report missing confirmation: ${output}"
+done
+ok "streamed NVIDIA blacklist requires both passthrough confirmations"
+
 for contract in \
   'inventory|preflight|prepare|verify|attach|detach|status|unprepare' \
   '--remove' \
