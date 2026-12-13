@@ -259,6 +259,8 @@ class Host:
                     reason = 'Native monitoring interface is accessible; verify nvtop interactively'
                 if assigned:
                     reason = 'Excluded from host setup: VFIO binding or VM assignment exists'
+                elif ready and not shutil.which('nvtop'):
+                    reason = 'Native monitoring interface is accessible, but nvtop is missing'
                 capability = caps.get(bdf)
                 architecture = self.catalog['nvidia_architectures'].get(capability) if vendor == 'nvidia' else None
                 architecture_source = 'nvidia-smi compute_cap' if architecture else None
@@ -277,6 +279,7 @@ class Host:
                 compute = {'profile': {'nvidia': 'cuda', 'amd': 'rocm'}.get(vendor),
                            'architecture': architecture, 'compute_capability': capability,
                            'status': 'requires-profile-validation',
+                           'reason': 'Compute installation requires an explicit profile and reviewed host/GPU/kernel catalog match',
                            'constraints': self.catalog.get('compute_constraints', {}).get(architecture, {})}
                 devices.append({**function, 'vendor': vendor, 'model': model,
                                 'architecture': architecture, 'architecture_source': architecture_source,
@@ -284,9 +287,11 @@ class Host:
                                 'assignment': {'eligible_for_host': not assigned and vendor != 'unknown',
                                                'vm_assignments': group['vm_assignments']},
                                 'device_nodes': nodes,
-                                'driver_ready': ready and not assigned,
+                                'nvml_driver_version': nvml[bdf][0] if bdf in nvml else None,
+                                'driver_ready': binding in {'nvidia': ['nvidia'], 'intel': ['i915', 'xe'], 'amd': ['amdgpu']}.get(vendor, []) and not assigned,
                                 'monitoring': {'status': 'assigned-elsewhere' if assigned else ('available' if ready and shutil.which('nvtop') else 'unavailable'),
-                                               'reason': reason, 'nvtop_installed': bool(shutil.which('nvtop'))},
+                                               'reason': reason, 'interface_ready': ready and not assigned,
+                                               'nvtop_installed': bool(shutil.which('nvtop'))},
                                 'compute': compute})
         self.snapshot = {'schema_version': 1, 'observed_at': now(), 'host': platform,
                          'devices': sorted(devices, key=lambda item: item['bdf']),
@@ -335,6 +340,11 @@ class Host:
                 if (entry['profile'] == profile and entry['debian_codename'] == 'trixie'
                     and self.kernel in entry['kernels']
                     and all(d['architecture'] in entry['architectures'] and d['driver_ready'] for d in target)):
+                    if profile == 'cuda':
+                        minimum = tuple(map(int, entry['minimum_driver'].split('.')))
+                        if any(not d['nvml_driver_version'] or not re.fullmatch(r'\d+(\.\d+)+', d['nvml_driver_version'])
+                               or tuple(map(int, d['nvml_driver_version'].split('.'))) < minimum for d in target):
+                            continue
                     maximums = [d['compute']['constraints'].get('cuda_max_major', 999) for d in target]
                     if profile == 'cuda' and int(entry['version'].split('.')[0]) > min(maximums):
                         continue
@@ -566,6 +576,7 @@ def parser():
     finish.add_argument('--state', required=True)
     finish.add_argument('--stage', required=True)
     finish.add_argument('--error')
+    finish.add_argument('--changed', action='store_true')
     return result
 
 
@@ -577,6 +588,8 @@ def main():
     try:
         host = Host()
         host.platform()
+        if args.action in ('dependencies', 'native') and args.check and args.dry_run:
+            raise Failure('Choose one of --check or --dry-run')
         if args.action == 'inventory':
             value = host.inventory()
             if not args.stdout:
@@ -607,6 +620,7 @@ def main():
                         host.finish(value['state'])
                 else:
                     host.stage = args.stage
+                    host.changed = args.changed
                     host.finish(args.state, args.error)
                     value = {'state': args.state}
         print(json.dumps(value, sort_keys=True))

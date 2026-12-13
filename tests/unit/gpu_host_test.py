@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 if sys.platform != 'linux' or os.environ.get('GITHUB_ACTIONS') != 'true' or sys.version_info[:2] != (3, 13):
     raise SystemExit('GPU host fixtures require pinned Linux GitHub Actions / Python 3.13')
@@ -46,7 +47,7 @@ elif name=='dpkg-query':
     else:
         value=packages().get(args[-1])
         if value is None: sys.exit(1)
-        print('installed' if 'Status-Status' in args[-2] else value)
+        print('installed' if 'Status-Status' in args[-2] else ('ii ' if 'Status-Abbrev' in args[-2] else value))
 elif name=='apt-cache':
     print('  Candidate: '+('(none)' if env('NO_CANDIDATE')==args[-1] else '1.0'))
     if env('POLICY_STREAM'): sys.stdout.write('x'*1048576+'\n')
@@ -75,7 +76,7 @@ elif name=='modinfo':
     if env('MISSING_MODULE') and not (root/'module-fixed').exists(): sys.exit(1)
     print('/lib/modules/fixture/'+args[-1]+'.ko')
 elif name=='depmod': put(root/'module-fixed','yes')
-elif name in ('update-initramfs','udevadm'): pass
+elif name in ('update-initramfs','udevadm','journalctl'): pass
 elif name=='nvidia-smi':
     if env('SMI_FAIL'): sys.exit(1)
     if 'compute_cap' in ' '.join(args): print(env('CAPS'))
@@ -98,7 +99,7 @@ class HostTests(unittest.TestCase):
         self.bin=self.root/'bin';self.bin.mkdir()
         for name in ('id','uname','hostname','pveversion','dpkg','dpkg-query','systemd-detect-virt',
                      'apt-cache','apt-get','modprobe','modinfo','depmod','update-initramfs',
-                     'udevadm','nvidia-smi','lspci','nvtop','curl'):
+                     'udevadm','journalctl','nvidia-smi','lspci','nvtop','curl'):
             path=self.bin/name;path.write_text(STUB);path.chmod(0o755)
         (self.bin/'dkms.template').write_text(STUB)
         (self.root/'etc').mkdir()
@@ -223,6 +224,29 @@ class HostTests(unittest.TestCase):
         self.assertIn('No reviewed cuda installation',result.stderr)
         self.assertFalse(self.mutations())
 
+    def test_compute_catalog_enforces_architecture_and_driver_before_pinned_userspace(self):
+        self.gpu(vendor='0x10de',device='0x1c30',driver='nvidia')
+        directory=self.root/'dev';directory.mkdir()
+        for name in ('nvidiactl','nvidia0'): (directory/name).symlink_to('/dev/null')
+        spec=importlib.util.spec_from_file_location('production_gpu_host',ROOT/'cli/gpu/host.py')
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        environment=dict(self.environment,FAKE_NVML='00000000:21:00.0, 580.196.11, 0',FAKE_CAPS='00000000:21:00.0, 6.1')
+        with mock.patch.dict(os.environ,environment):
+            host=module.Host(ROOT);host.inventory()
+            # This fixture entry tests resolver policy, not a supported PVE combination.
+            entry={'profile':'cuda','debian_codename':'trixie','kernels':[host.kernel],
+                   'architectures':['pascal'],'minimum_driver':'580.0',
+                   'version':'13.0.2','packages':['cuda-toolkit-13-0=1.0']}
+            host.catalog['compute_installations']=[entry]
+            with self.assertRaises(module.Failure): host.dependency_plan('nvidia','cuda',nvidia_build=False)
+            entry.update(version='12.9.1',packages=['cuda-toolkit-12-9=1.0'],minimum_driver='590.0')
+            with self.assertRaises(module.Failure): host.dependency_plan('nvidia','cuda',nvidia_build=False)
+            entry['minimum_driver']='580.0'
+            host.dependencies('nvidia','cuda',nvidia_build=False)
+        installed=json.loads((self.root/'packages.json').read_text())
+        self.assertEqual(installed['cuda-toolkit-12-9'],'1.0')
+        self.assertNotIn('nvidia-driver',installed)
+
     def test_intel_prepare_native_driver_then_read_only_check(self):
         self.gpu()
         self.call('intel',streamed=True)
@@ -237,6 +261,26 @@ class HostTests(unittest.TestCase):
         self.call('intel','--dry-run',code=4,ALIAS='i915 xe')
         self.assertFalse(self.mutations())
         self.assertFalse((self.root/'var').exists())
+
+    def test_structured_amd_reuses_repair_and_preserves_assigned_device(self):
+        path=self.gpu(vendor='0x1002')
+        sensors=path/'hwmon/hwmon0';sensors.mkdir(parents=True)
+        (sensors/'temp1_input').write_text('55000')
+        (sensors/'temp1_label').write_text('edge')
+        self.gpu('0000:32:00.0',vendor='0x1002',driver='vfio-pci')
+        state=self.root/'etc/ansible/proxmox/gpu-passthrough/host.state'
+        state.parent.mkdir(parents=True);state.write_text('{"format":4,"fixture":"preserve"}')
+        self.call('amd',streamed=True)
+        self.assertEqual(state.read_text(),'{"format":4,"fixture":"preserve"}')
+        self.assertEqual((self.root/'sys/bus/pci/devices/0000:32:00.0/driver').resolve().name,'vfio-pci')
+        facts=json.loads((self.root/'var/lib/proxmox-gpu/inventory.json').read_text())
+        self.assertEqual(facts['devices'][0]['monitoring']['status'],'available')
+
+    def test_intel_repairs_only_running_kernel_package(self):
+        self.gpu()
+        self.call('intel',MISSING_MODULE='1')
+        installs=[c for c in self.commands() if c[0]=='apt-get' and '--reinstall' in c and '-s' not in c]
+        self.assertEqual(installs,[['apt-get','-y','--no-install-recommends','install','--reinstall','proxmox-kernel-7.0.14-33-pve']])
 
     def test_native_ownership_guard_blocks_blacklist_and_override(self):
         path=self.gpu()

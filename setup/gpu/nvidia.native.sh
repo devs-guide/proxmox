@@ -361,7 +361,7 @@ setup.run() {
 }
 
 host.dependencies() {
-  local -a options=(--vendor nvidia)
+  local -a options=(--vendor nvidia --profile "${GPU_PROFILE}")
   local option dry=0
   for option in "$@"; do [[ "${option}" != --dry-run ]] || dry=1; done
   if ((DRY_RUN == 1 && dry == 0)); then options+=(--dry-run); fi

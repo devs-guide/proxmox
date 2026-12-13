@@ -56,6 +56,7 @@ elif name == 'dpkg-query':
     if 'binary:Package' in args[-1]:
         if 'Version' in args[-1]:
             base=['python3','jq','curl','ca-certificates','pciutils','kmod','nvtop']
+            if env('MISSING_NVTOP'): base.remove('nvtop')
             build=['build-essential','pkg-config','libglvnd-dev','proxmox-headers-'+env('KERNEL','7.0.14-33-pve')]
             if (root/'prerequisites').exists() or installed(): base+=build
             if not (root/'dkms-missing').exists() or (root/'dkms-package').exists(): base+=['dkms']
@@ -272,7 +273,7 @@ class NvidiaRunnerTests(unittest.TestCase):
         self.assertIn('exit=1 stage=prerequisites', output)
         self.assertEqual(self.state()['stage'], 'prerequisites')
         output = self.run_runner(success=False, SKIP_DKMS='1')
-        self.assertIn('dkms executable is still missing', output)
+        self.assertIn('dkms is not installed', output)
         self.assertFalse((self.root / 'etc/modprobe.d/proxmox-nvidia-native.conf').exists())
         self.assertFalse(any(c[0] in ('make','nvidia-installer','update-initramfs') for c in self.commands()))
 
@@ -289,7 +290,9 @@ class NvidiaRunnerTests(unittest.TestCase):
     def test_unexpected_exit_before_logging_reports_stage_and_status(self):
         output = self.run_runner(success=False, MODCONFIG_FAIL='1')
         self.assertIn('exit=37 stage=compatibility', output)
-        self.assertFalse((self.root / 'var').exists())
+        self.assertFalse((self.root / 'var/lib/proxmox-gpu-nvidia').exists())
+        shared = json.loads((self.root / 'var/lib/proxmox-gpu/result.json').read_text())
+        self.assertEqual(shared['state'], 'failed')
         self.assertFalse(self.mutations())
 
     def test_native_install_and_idempotent_rerun(self):
@@ -308,7 +311,8 @@ class NvidiaRunnerTests(unittest.TestCase):
     def test_tools_only_does_not_touch_driver_userspace_or_modules(self):
         self.run_runner('--tools-only')
         self.assertEqual(self.state()['state'], 'tools-installed')
-        self.assertEqual(self.mutations(), [['apt-get', '-y', '--no-install-recommends', 'install', 'nvtop']])
+        # nvtop is already installed in this fixture; the shared resolver is a no-op.
+        self.assertEqual(self.mutations(), [])
         self.assertFalse((self.root / 'installed').exists())
         self.ready()
         self.clear_commands()
@@ -379,7 +383,7 @@ class NvidiaRunnerTests(unittest.TestCase):
         self.gpu(driver='vfio-pci')
         self.run_runner()
         self.assertEqual(self.state()['state'], 'vfio-owned')
-        self.assertEqual(self.mutations(), [['apt-get', '-y', '--no-install-recommends', 'install', 'nvtop']])
+        self.assertEqual(self.mutations(), [])
         self.run_runner('--check', success=False)
 
     def test_dry_run_and_check_do_not_write_persistent_state(self):
@@ -393,7 +397,7 @@ class NvidiaRunnerTests(unittest.TestCase):
     def test_streamed_runner_fetches_declared_production_dependencies(self):
         self.run_runner('--dry-run', streamed=True)
         fetched = [c for c in self.commands() if c[0] == 'curl']
-        self.assertEqual(len(fetched), 3)
+        self.assertEqual(len(fetched), 7)
         self.assertTrue(any('/nvidia.native.sh' in ' '.join(c) for c in fetched))
         self.assertFalse(self.mutations())
 
@@ -401,7 +405,7 @@ class NvidiaRunnerTests(unittest.TestCase):
         self.gpu(driver='nouveau')
         self.run_runner(success=False, CHECKSUM_FAIL='1')
         self.assertEqual(self.state()['stage'], 'download')
-        self.assertTrue(any(c[0]=='apt-get' and 'dkms' in c for c in self.mutations()))
+        self.assertTrue(any(c[0]=='apt-get' and 'proxmox-headers-7.0.14-33-pve' in c for c in self.mutations()))
         self.assertFalse(any(c[0] in ('make','nvidia-installer','update-initramfs') for c in self.commands()))
         self.clear_commands()
         self.run_runner(success=False, BUILD_FAIL='1')
@@ -416,7 +420,7 @@ class NvidiaRunnerTests(unittest.TestCase):
         self.run_runner(success=False, REMOVE_PLAN='Remv proxmox-ve [9.0]')
         self.run_runner(success=False, REMOVE_PLAN='Purg proxmox-ve [9.0]')
         self.run_runner(success=False, APT_PLAN='Inst libnvidia-ml1 (550 Debian)')
-        self.run_runner('--tools-only', success=False, APT_PLAN='Inst nvidia-kernel-dkms (550 Debian)')
+        self.run_runner('--tools-only', success=False, MISSING_NVTOP='1', APT_PLAN='Inst nvidia-kernel-dkms (550 Debian)')
         self.assertFalse(self.mutations())
 
     def test_config_only_driver_packages_are_reconciled(self):

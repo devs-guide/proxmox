@@ -55,8 +55,10 @@ cleanup() {
   trap - EXIT
   if ((GPU_HOST_SAVE == 1)); then
     local shared_state="${RESULT}"
+    local -a changed=()
     ((status == 0)) || shared_state=failed
-    python3 "${SUPPORT_ROOT}/cli/gpu/host.py" finish --state "${shared_state}" --stage "${STAGE}" --error "${ERROR_MESSAGE}" >/dev/null || {
+    if ((MUTATING == 1)) || { [[ -s "${TMP_ROOT}/dependencies.json" ]] && jq -e '.would_change == true' "${TMP_ROOT}/dependencies.json" >/dev/null; }; then changed=(--changed); fi
+    python3 "${SUPPORT_ROOT}/cli/gpu/host.py" finish --state "${shared_state}" --stage "${STAGE}" --error "${ERROR_MESSAGE}" "${changed[@]}" >/dev/null || {
       printf '[setup.gpu.nvidia][error] Could not refresh shared GPU facts\n' >&2
       ((status != 0)) || status=1
     }

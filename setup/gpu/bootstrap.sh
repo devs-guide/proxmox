@@ -46,8 +46,10 @@ gpu.bootstrap.tools() {
   fi
   printf '[setup.gpu] Installing bootstrap tools: %s\n' "${missing[*]}" >&2
   plan="$(apt-get -s --no-install-recommends install "${missing[@]}")" || return 1
-  if awk '$1 == "Remv" || $1 == "Purg" {bad=1} END {exit !bad}' <<< "${plan}"; then
-    printf '[setup.gpu][error] Bootstrap APT plan proposes removals\n' >&2; return 1
+  if awk '$1 == "Remv" || $1 == "Purg" {bad=1}
+    $1 == "Inst" && ($2 ~ /^(nvidia-|libnvidia-|libcuda|cuda-drivers|amdgpu-dkms|linux-image-|proxmox-kernel-)/) {bad=1}
+    END {exit !bad}' <<< "${plan}"; then
+    printf '[setup.gpu][error] Bootstrap APT plan proposes removals or driver/kernel changes\n' >&2; return 1
   fi
   DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install "${missing[@]}" >&2 || return 1
   for package in "${missing[@]}"; do
