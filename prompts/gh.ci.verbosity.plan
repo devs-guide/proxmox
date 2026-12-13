@@ -1,0 +1,196 @@
+# GitHub CI verbosity and execution overhead — human review plan
+
+Status: proposal for a future implementation task. This branch changes only
+this plan; it does not change tests, workflows, deployment gates, or NVIDIA code.
+
+Branch: `feature/gh-ci-verbosity-plan`, based on `main`.
+
+## Goal and evidence
+
+Reduce repeated test execution, unrelated work on routine feature changes, and
+successful-run log volume while preserving production regression coverage and
+useful failure diagnostics. Separate execution cost from output verbosity:
+printing fewer lines does not eliminate Ansible startup or subprocess work.
+
+The measured source is the NVIDIA feature at
+`b002cd63b10d3716d82060ec2dfe2ed5fc17067f` (PR #16). That feature is not yet
+merged into this plan branch. Rebase onto the accepted implementation and
+remeasure when the future CI task starts; do not copy unreleased runtime code
+into this branch merely to implement the CI plan.
+
+Observed successful runs:
+
+| Measurement | Earlier NVIDIA candidate | Narrowed NVIDIA candidate |
+| --- | ---: | ---: |
+| Run | [49078824138](https://github.com/devs-guide/proxmox/actions/runs/49078824138) | [49157054912](https://github.com/devs-guide/proxmox/actions/runs/49157054912) |
+| Validation job | 5m03s | 7m39s |
+| Install pinned dependencies | 29s | 82s |
+| Release/runtime/feature validation step | 4m23s | 5m59s |
+| NVIDIA validator | approximately 42s | approximately 176s |
+| VM GPU validator | approximately 78s | approximately 66s |
+| Runtime validator | approximately 97s | approximately 83s |
+
+The 156-second job increase includes 53 seconds of environment setup variation
+and 96 seconds of extra validation-step time. NVIDIA execution grew while some
+other suites became faster. These two runs establish a concrete comparison,
+not a claim that every successive run is slower. Queue time is excluded.
+Validator durations below come from timestamped wrapper boundaries; nested
+fixtures do not yet have individual timers. Log-line counts are approximate.
+
+## What currently runs on each qualifying validation
+
+`.github/workflows/www.pages.yml` runs release and runtime validators, then
+every dedicated validator except Pages, release, runtime, and VM restore.
+VM restore is invoked inside the runtime validator instead. This happens for
+each qualifying feature push, pull request to main, main push, and explicit
+publication dispatch. It is not a statement about every workflow in the repo;
+for example, prompts-only changes are outside this workflow's current paths.
+
+| Suite or work | Latest observed cost / output | Proposed treatment |
+| --- | --- | --- |
+| `actions/validate.release.sh` | Under a second; all tracked shell syntax and release hygiene | Keep the lightweight gate; consolidate repeated syntax checks only after confirming coverage. |
+| `actions/validate.runtime.sh` | About 83s, 1,203 lines | Separate static contracts from behavior/Ansible matrices; give nested suites one owner; select relevant behavior work on feature changes. |
+| `actions/validate.bootstrap.policy.sh` | About 0.6s | Keep bootstrap policy/playlist coverage; select it for bootstrap or shared-policy changes. |
+| `actions/validate.gpu.amd.sh` | About 1.9s | Preserve tests; omit from unrelated NVIDIA-only behavior runs when dependency selection proves independence. |
+| `actions/validate.gpu.nvidia.sh` | About 176s: 35 cases in 81.110s, then 45 cases in 94.736s | Remove the accidental second execution of the 35 driver cases. Keep all 35 driver cases and 10 distinct helper cases. |
+| `actions/validate.lxc.samba.sh` | About 21s | Preserve Samba, credential, network parsing, transaction, and rollback cases; scope to affected files and deduplicate shared policy scripts. |
+| `actions/validate.pve.tooling.sh` | Two invocations; standalone about 0.1s | Keep one equivalent invocation per validation; savings are small, so this is cleanup rather than the main speed improvement. |
+| `actions/validate.storage.zfs.sh` | About 10s, 725 lines | Preserve destructive-operation guards/fixtures; scope to storage dependencies and summarize successful Ansible output. |
+| `actions/validate.temperature.gpu.sh` | About 0.8s | Preserve temperature/power-state fixtures; scope to its declared dependencies. |
+| `actions/validate.vm.gpu.sh` | About 66s | Preserve production Ansible rendering, ownership, and passthrough fixtures; omit from unrelated feature behavior runs only when shared dependencies are unchanged. |
+| `actions/validate.vm.restore.sh` | Included in runtime time; not individually timed | Preserve restore/rollback tests; measure separately and select for restore/shared CLI changes. Do not mistakenly add another invocation to the outer loop. |
+| Static Pages build and local dependency comparison | About 1s each | Keep for published artifacts; use concise success summaries. |
+| Remote Pages comparison | Deployment only; propagation/retries vary | Keep after deployment. This validates different evidence from the local build and is not a redundant test to delete. |
+
+Runtime behavior currently includes these policy scripts:
+
+- `data_link_policy_test.sh`
+- `data_link_ifreload_policy_test.sh`
+- `ansible_regex_presence_policy_test.sh`
+- `network_update_playbook_policy_test.sh`
+- `ansible_runtime_policy_test.sh`
+- `debian_lxc_template_policy_test.sh`
+- `network_snapshot_policy_test.sh`
+- `pve_tooling_policy_test.sh`, through its dedicated validator
+- VM restore fixtures, through their dedicated validator
+
+It also launches eight Ansible check-mode runs: package installation plus
+users, LAN, and network for each of the PVE 9.1/Trixie and 6.4/Buster lanes.
+It runs fifteen top-level Ansible syntax checks covering hardware/VLAN,
+container creation/base/users/network, Debian Node/Codex, and PVE guard/users/
+Node/Codex. These are candidates for dependency-based selection, not deletion
+of either supported release lane. Additional syntax checks inside dedicated
+validators remain part of their own suite until ownership is consolidated.
+
+Other dedicated tests include `bootstrap_playlist_test.sh`; LXC network NIC,
+network transaction, Samba credential, and Samba config fixtures; native AMD
+repair fixtures; temperature fixtures; ZFS fixtures; and VM GPU rendering/
+passthrough fixtures. Preserve their assertions and production parser usage.
+
+## Confirmed duplicate execution to remove first
+
+1. `tests/unit/gpu_nvidia_helpers_test.py` imports the `NvidiaRunnerTests`
+   TestCase class into its module globals. `unittest.main()` discovers that
+   imported class as well as the ten helper cases. The validator already ran
+   the driver module, so it executes 80 cases rather than 45 distinct cases.
+   Import the fixture module as a module and reference its class through that
+   module, or use an equivalent fixtures-only import without exposing another
+   discoverable TestCase. Keep the production tests unchanged. The duplicate
+   driver run is the largest immediately removable execution cost; roughly
+   81 seconds is a current estimate, not a guaranteed future saving.
+2. `validate.pve.tooling.sh` is called by `validate.runtime.sh` and again by
+   the workflow's validator loop. Give this suite one owner; retain different
+   variants if their inputs actually differ.
+3. `network_snapshot_policy_test.sh` is called by both runtime and LXC/Samba
+   validation. Schedule the identical suite once for the same inputs.
+4. `network_update_playbook_policy_test.sh` has the same runtime/LXC duplicate
+   callers. Schedule it once while preserving transaction and rollback suites,
+   which test different behavior.
+5. Release validation syntax-checks every tracked shell script; runtime and
+   feature validators repeat many `bash -n` checks. Consolidation is optional
+   after measuring, because this is cheap and must retain useful standalone
+   validator behavior.
+
+Do not delete checks just because they are fast, repetitive-looking, or test
+failures that have not occurred recently. In particular, retain missing-DKMS,
+APT producer-failure/SIGPIPE, headers, checksum, Nouveau reboot/resume, NVML,
+read-only, ownership, parser, secret-handling, and rollback coverage. Remove
+duplicate invocations, not distinct regression cases.
+
+## Proposed future implementation
+
+### Suite ownership and selection
+
+- Give every suite a stable identity and one orchestration owner. A run key is
+  suite plus input variant; different release/platform variants remain valid.
+  Keep static file checks separate from behavior fixtures and Ansible checks.
+- On routine feature pushes/PRs, run common lightweight hygiene plus affected
+  behavior suites. Derive affected files from a reliable change base and the
+  existing runner dependency declarations/publication manifest; keep an
+  explicit reviewed suite-to-feature mapping rather than filename guesses.
+- Changes to shared bootstrap/runtime/helpers, group variables, publication
+  wiring, CI orchestration, or unknown dependencies select the full suite.
+  Missing change-base information also selects the full suite. Deletions and
+  renames must be included in dependency impact calculation.
+- A NVIDIA-only code change should select NVIDIA behavior plus applicable
+  common/static/publication checks. It should not automatically run unrelated
+  ZFS, Samba, VM restore, or the two-release Ansible behavior matrix.
+- Documentation-only changes keep applicable documentation/static contracts
+  and publication checks without running unrelated behavior suites. Preserve
+  the existing absence of a build trigger for prompts-only plan changes.
+- Keep full validation for main, release candidates, and publication dispatch
+  in the initial implementation. Do not weaken exact-SHA authorization,
+  explicit publication confirmation, or post-deploy comparisons. Reusing a
+  prior validated deployment artifact is a separate future proposal, not an
+  assumed shortcut in this plan.
+
+### Output and environment setup
+
+- Add `CI_LOG_LEVEL=summary|full`, defaulting to `summary`. Routine success
+  output is one line per suite with status, elapsed time, and available case
+  counts, followed by a compact job summary.
+- Write complete suite output to separate log files instead of replaying all
+  successful output. Upload logs and timing data with seven-day retention.
+  On failure print the failed suite's full log, keep its exit status, emit a
+  useful GitHub annotation, and upload logs with an always-run step. Full
+  mode exposes grouped complete logs. Never use `continue-on-error` or hide
+  failures behind filtering to make the job appear successful.
+- Record machine-readable suite and environment setup timings so runtime and
+  logging improvements can be evaluated independently. Existing output is
+  buffered by the wrapper, so current nested-fixture timing cannot be inferred
+  reliably from each printed line.
+- Cache pip downloads and the pinned Ansible collection using keys that
+  include runner OS/architecture, Python version, and pinned dependency inputs.
+  Verify the same exact versions after restoring a cache. Do not cache a
+  virtual environment across incompatible interpreters or relax pinned tools.
+- Avoid installing Ansible for a selected job that needs only Bash/Python
+  NVIDIA fixtures, if the final job split permits it. Keep Ansible available
+  for every selected suite that actually requires it.
+
+### Validation and acceptance for that future task
+
+- Run implementation tests only in pinned Linux GitHub Actions. Never run
+  validators, fixtures, or acceptance tests on local macOS.
+- Prove every expected NVIDIA test identity runs once: currently 35 driver
+  and 10 helper cases. Derive discovery expectations from the suites rather
+  than freezing a count that would prohibit future tests.
+- Test selection for NVIDIA-only, storage-only, docs-only, prompts-only,
+  shared dependencies, renames/deletions, unknown paths, and missing base refs.
+  Shared/unknown cases must select full validation.
+- Inject a failing test/validator and prove summary and full modes both fail
+  with visible diagnostics, preserved exit status, and retained logs. Confirm
+  skipped suites are reported as unselected, not as successful test execution.
+- Compare selected-suite identities with a full baseline and record at least
+  three comparable Linux runs; report median validation time, setup time,
+  unique case executions, and visible log lines separately. Do not attribute
+  queue/network variance to test changes.
+- Target removal of all confirmed duplicate invocations and at least a 70%
+  reduction in successful validation log lines, while preserving complete log
+  artifacts and full release/publication coverage. Treat time savings as
+  measured outcomes, not a reason to weaken correctness gates.
+
+## Review boundary
+
+Approve a future implementation of deduplication, suite timing, summary logs,
+safe dependency-based selection, and pinned dependency caching. No current
+workflow, test, or publication behavior is changed by this plan document.
