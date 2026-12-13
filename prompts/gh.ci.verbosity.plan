@@ -1,7 +1,7 @@
 # GitHub CI verbosity and execution overhead — human review plan
 
-Status: proposal for a future implementation task. This branch changes only
-this plan; it does not change tests, workflows, deployment gates, or NVIDIA code.
+Status: proposal for a future CI implementation task. This branch contains the
+review document.
 
 Branch: `feature/gh-ci-verbosity-plan`, based on `main`.
 
@@ -18,24 +18,21 @@ merged into this plan branch. Rebase onto the accepted implementation and
 remeasure when the future CI task starts; do not copy unreleased runtime code
 into this branch merely to implement the CI plan.
 
-Observed successful runs:
+| Measurement | Earlier feature push | Narrowed feature push | Publication of the narrowed commit |
+| --- | ---: | ---: | ---: |
+| Run | [49078824138](https://github.com/devs-guide/proxmox/actions/runs/49078824138) | [49157054912](https://github.com/devs-guide/proxmox/actions/runs/49157054912) | [49158004883](https://github.com/devs-guide/proxmox/actions/runs/49158004883) |
+| Validation job | 5m03s | 7m39s | 9m11s |
+| Install pinned dependencies | 29s | 82s | 30s |
+| Release/runtime/feature validation step | 4m23s | 5m59s | 8m31s |
+| NVIDIA validator | approximately 42s | approximately 176s | approximately 253s |
+| VM GPU validator | approximately 78s | approximately 66s | approximately 95s |
+| Runtime validator | approximately 97s | approximately 83s | approximately 114s |
 
-| Measurement | Earlier NVIDIA candidate | Narrowed NVIDIA candidate |
-| --- | ---: | ---: |
-| Run | [49078824138](https://github.com/devs-guide/proxmox/actions/runs/49078824138) | [49157054912](https://github.com/devs-guide/proxmox/actions/runs/49157054912) |
-| Validation job | 5m03s | 7m39s |
-| Install pinned dependencies | 29s | 82s |
-| Release/runtime/feature validation step | 4m23s | 5m59s |
-| NVIDIA validator | approximately 42s | approximately 176s |
-| VM GPU validator | approximately 78s | approximately 66s |
-| Runtime validator | approximately 97s | approximately 83s |
-
-The 156-second job increase includes 53 seconds of environment setup variation
-and 96 seconds of extra validation-step time. NVIDIA execution grew while some
-other suites became faster. These two runs establish a concrete comparison,
-not a claim that every successive run is slower. Queue time is excluded.
-Validator durations below come from timestamped wrapper boundaries; nested
-fixtures do not yet have individual timers. Log-line counts are approximate.
+NVIDIA accounted for the largest test increase between feature pushes. The two
+runs of the narrowed commit show how much hosted runner and dependency costs
+can vary with the same source. Use multiple comparable runs when measuring a
+change. Timings exclude queue delay and come from validator boundaries. Nested
+fixtures lack individual timers. Log-line counts are approximate.
 
 Deployment is a separate measurement: the publication dispatch repeats the
 full validation, and GitHub Pages also has its own build/deployment queue. A
@@ -51,13 +48,13 @@ each qualifying feature push, pull request to main, main push, and explicit
 publication dispatch. It is not a statement about every workflow in the repo;
 for example, prompts-only changes are outside this workflow's current paths.
 
-| Suite or work | Latest observed cost / output | Proposed treatment |
+| Suite or work | Narrowed feature push cost / output | Proposed treatment |
 | --- | --- | --- |
 | `actions/validate.release.sh` | Under a second; all tracked shell syntax and release hygiene | Keep the lightweight gate; consolidate repeated syntax checks only after confirming coverage. |
 | `actions/validate.runtime.sh` | About 83s, 1,203 lines | Separate static contracts from behavior/Ansible matrices; give nested suites one owner; select relevant behavior work on feature changes. |
 | `actions/validate.bootstrap.policy.sh` | About 0.6s | Keep bootstrap policy/playlist coverage; select it for bootstrap or shared-policy changes. |
 | `actions/validate.gpu.amd.sh` | About 1.9s | Preserve tests; omit from unrelated NVIDIA-only behavior runs when dependency selection proves independence. |
-| `actions/validate.gpu.nvidia.sh` | About 176s: 35 cases in 81.110s, then 45 cases in 94.736s | Remove the accidental second execution of the 35 driver cases. Keep all 35 driver cases and 10 distinct helper cases. |
+| `actions/validate.gpu.nvidia.sh` | About 176s (35 cases in 81.110s, then 45 in 94.736s) | Replace the 45 distinct cases with six focused monitoring scenarios. Remove accidental duplicate discovery and retire overlapping whole-runner variants. |
 | `actions/validate.lxc.samba.sh` | About 21s | Preserve Samba, credential, network parsing, transaction, and rollback cases; scope to affected files and deduplicate shared policy scripts. |
 | `actions/validate.pve.tooling.sh` | Two invocations; standalone about 0.1s | Keep one equivalent invocation per validation; savings are small, so this is cleanup rather than the main speed improvement. |
 | `actions/validate.storage.zfs.sh` | About 10s, 725 lines | Preserve destructive-operation guards/fixtures; scope to storage dependencies and summarize successful Ansible output. |
@@ -92,17 +89,48 @@ network transaction, Samba credential, and Samba config fixtures; native AMD
 repair fixtures; temperature fixtures; ZFS fixtures; and VM GPU rendering/
 passthrough fixtures. Preserve their assertions and production parser usage.
 
-## Confirmed duplicate execution to remove first
+## Reduce NVIDIA to six scenarios
+
+A routine NVIDIA monitoring change should exercise these six scenarios through
+the production entrypoints. Reuse the current fixtures and check command logs
+for package, build, and boot side effects. The budget is 12 public-script starts
+across the suite, including any parameterized cases.
+
+| Scenario | What it proves | Script starts |
+| --- | --- | ---: |
+| Fresh Pascal host with Nouveau and no DKMS | Stream setup and verify DKMS plus matching headers precede the build. Simulate the requested reboot, rerun to check driver and NVML readiness, then rerun once to verify no reinstall. Include a VFIO-bound sibling and verify its binding is preserved. | 3 |
+| Ampere monitoring | Stream `--monitor` on a terminal with a ready open-module stack. Then inject an NVML failure and require `--check` to fail without mutations. | 2 |
+| Dependency failures | Through `dependencies.sh`, cover a missing header candidate, APT returning success without installing DKMS, and a simulated removal of a protected package. Verify diagnostics and the absence of driver/boot changes. | 3 |
+| Read-only helpers | Check streamed inventory JSON for a host without a working NVIDIA driver, and verify the dependency preview does not install packages or save state. The fresh-host scenario covers saved facts. | 2 |
+| Tools-only | Install missing nvtop while verifying that APT leaves the driver and DKMS stack alone. | 1 |
+| Failed compilation | Verify a failed build leaves Nouveau configuration unchanged and never reports driver readiness. | 1 |
+
+- Consolidate repeated clean-install, reboot/resume, idempotence, and DKMS
+  cases into the fresh-host scenario. Retire the extra full-runner GPU model,
+  argument, package output, and readiness permutations. Use one focused check
+  of the production function when a distinct historical regression warrants it.
+- Keep the APT producer-error/SIGPIPE regression as a direct check of the
+  production candidate parser when the dependency code changes. Use direct
+  catalog/checksum checks for installer or catalog changes. Move the shared
+  publication path parser assertions to the publication validator and replace
+  the fixed download count with the existing publication dependency comparison.
+- Take guest/Docker and explicit passthrough delegation cases out of the NVIDIA
+  monitoring suite. Keep a representative contract for each supported path
+  with its owning suite, selected when its implementation or a shared input
+  changes. Keep all applicable suites in full main/release/publication runs.
+- Use human Proxmox acceptance for actual kernel builds, driver loading, and
+  interactive nvtop on whatever eligible hardware is available.
+
+## Confirmed duplicate execution
 
 1. `tests/unit/gpu_nvidia_helpers_test.py` imports the `NvidiaRunnerTests`
    TestCase class into its module globals. `unittest.main()` discovers that
    imported class as well as the ten helper cases. The validator already ran
-   the driver module, so it executes 80 cases rather than 45 distinct cases.
-   Import the fixture module as a module and reference its class through that
-   module, or use an equivalent fixtures-only import without exposing another
-   discoverable TestCase. Keep the production tests unchanged. The duplicate
-   driver run is the largest immediately removable execution cost; roughly
-   81 seconds is a current estimate, not a guaranteed future saving.
+   the driver module, so it executes 80 cases for 45 distinct cases. Fix the
+   import or use an explicit suite so each retained scenario executes once.
+   The separately timed 35-case run took 81 to 116 seconds across the narrowed
+   push and publication, which estimates the duplicate cost. The six-scenario
+   redesign reduces the remaining work.
 2. `validate.pve.tooling.sh` is called by `validate.runtime.sh` and again by
    the workflow's validator loop. Give this suite one owner; retain different
    variants if their inputs actually differ.
@@ -116,11 +144,9 @@ passthrough fixtures. Preserve their assertions and production parser usage.
    after measuring, because this is cheap and must retain useful standalone
    validator behavior.
 
-Do not delete checks just because they are fast, repetitive-looking, or test
-failures that have not occurred recently. In particular, retain missing-DKMS,
-APT producer-failure/SIGPIPE, headers, checksum, Nouveau reboot/resume, NVML,
-read-only, ownership, parser, secret-handling, and rollback coverage. Remove
-duplicate invocations, not distinct regression cases.
+Outside NVIDIA, start by removing confirmed duplicate calls. Preserve the
+existing parser, secret-handling, and rollback coverage while assigning each
+suite one owner and selecting it by dependency.
 
 ## Proposed future implementation
 
@@ -180,9 +206,10 @@ duplicate invocations, not distinct regression cases.
 
 - Run implementation tests only in pinned Linux GitHub Actions. Never run
   validators, fixtures, or acceptance tests on local macOS.
-- Prove every expected NVIDIA test identity runs once: currently 35 driver
-  and 10 helper cases. Derive discovery expectations from the suites rather
-  than freezing a count that would prohibit future tests.
+- Verify the six NVIDIA scenarios run once and use at most 12 public-script
+  starts. Count actual starts so loops cannot hide repeated end-to-end work.
+  Target a median of 30 seconds or less for routine NVIDIA monitoring checks
+  on comparable Linux runners. Measure component checks and setup separately.
 - Test selection for NVIDIA-only, storage-only, docs-only, prompts-only,
   shared dependencies, renames/deletions, unknown paths, and missing base refs.
   Shared/unknown cases must select full validation.
@@ -200,6 +227,6 @@ duplicate invocations, not distinct regression cases.
 
 ## Review boundary
 
-Approve a future implementation of deduplication, suite timing, summary logs,
-safe dependency-based selection, and pinned dependency caching. No current
-workflow, test, or publication behavior is changed by this plan document.
+Review the six NVIDIA scenarios and the suite boundaries before implementing
+test consolidation, timing, summary logs, dependency-based selection, and
+pinned dependency caching in a future task.
