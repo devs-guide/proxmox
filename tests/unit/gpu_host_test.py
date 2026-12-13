@@ -170,6 +170,25 @@ class HostTests(unittest.TestCase):
         self.assertFalse(facts['devices'][0]['assignment']['eligible_for_host'])
         self.assertEqual(facts['devices'][0]['assignment']['vm_assignments'][0]['vmid'],101)
 
+    def test_assignment_fields_whitespace_comments_and_exact_domains(self):
+        self.gpu()
+        directory=self.root/'etc/pve/qemu-server';directory.mkdir(parents=True)
+        cases=[('hostpci0:0000:21:00.0,pcie=1\n',True),
+               ('hostpci1:\t21:00.0,pcie=1\r\n',True),
+               ('  hostpci2 :  0000:21:00,pcie=1\n',True),
+               ('hostpci3: 0000:11:00.0;0000:21:00.1,pcie=1\n',True),
+               ('# hostpci0: 0000:21:00.0\n',False),
+               ('hostpci0: 0001:21:00.0\n',False),
+               ('description: hostpci0: 0000:21:00.0\n',False),
+               ('hostpcin: 0000:21:00.0\n',False)]
+        for text,assigned in cases:
+            with self.subTest(text=text):
+                (directory/'101.conf').write_bytes(text.encode())
+                facts=json.loads(self.call('inventory','--stdout').stdout)
+                assignments=facts['devices'][0]['assignment']['vm_assignments']
+                self.assertEqual(bool(assignments),assigned)
+                if assigned: self.assertEqual(assignments[0]['value'],text.rstrip('\n'))
+
     def test_native_profiles_do_not_require_dkms_or_headers(self):
         self.gpu()
         self.gpu('0000:32:00.0',vendor='0x1002')

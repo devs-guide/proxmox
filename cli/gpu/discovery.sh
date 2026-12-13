@@ -26,15 +26,18 @@ gpu.inventory_vm_assignments() {
   for config_file in "${PVE_ROOT}/qemu-server/"*.conf; do
     owner="$(basename "${config_file}" .conf)"
     while IFS= read -r line; do
-      read -r key value <<< "${line}"
-      [[ "${key}" =~ ^hostpci[0-9]+:$ ]] || continue
+      [[ "${line}" == *:* ]] || continue
+      key="${line%%:*}"
+      read -r key <<< "${key}"
+      [[ "${key}" =~ ^hostpci[0-9]+$ ]] || continue
+      value="${line#*:}"
+      read -r value <<< "${value}"
       value="${value%$'\r'}"
       addresses="${value%%,*}"
       addresses="${addresses#host=}"
       found=0
       while IFS= read -r address; do
         normalized="${address%.*}"
-        [[ "${normalized}" != "${address}" || "${address}" == *:*:* ]] || normalized="${address}"
         case "${normalized}" in
           ??:??) normalized="0000:${normalized}" ;;
         esac
