@@ -30,7 +30,7 @@ KERNEL=""
 RESULT=not-ready
 STAGE=discovery
 ERROR_MESSAGE=""
-INSTALLER_REVISION="2"
+INSTALLER_REVISION="3"
 HOST_GPUS=()
 DEVICE_REPORT='[]'
 SELECTED_RELEASE='{}'
@@ -46,10 +46,13 @@ need() { command -v "$1" >/dev/null 2>&1 || die "Required command missing: $1"; 
 cleanup() {
   local status=$?
   trap - EXIT
-  if ((status != 0 && MUTATING == 1)); then
-    RESULT=failed
-    record || true
-    printf '[setup.gpu.nvidia][error] stage=%s; inspect %s; installation may be partial\n' "${STAGE}" "${RUN_LOG}" >&2
+  if ((status != 0)); then
+    printf '[setup.gpu.nvidia][error] exit=%s stage=%s: %s\n' "${status}" "${STAGE}" "${ERROR_MESSAGE:-Native readiness was not established}" >&2
+    if ((MUTATING == 1)); then
+      RESULT=failed
+      record || true
+      printf '[setup.gpu.nvidia][error] inspect %s; installation may be partial\n' "${RUN_LOG}" >&2
+    fi
   fi
   [[ -z "${TMP_ROOT}" ]] || rm -rf -- "${TMP_ROOT}"
   exit "${status}"
@@ -57,7 +60,6 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-trap 'printf "[setup.gpu.nvidia][error] Operation failed; packages may be partially applied. Native readiness is not established.\n" >&2' ERR
 
 usage() {
   cat <<'EOF'
@@ -185,14 +187,21 @@ record() {
 }
 
 candidate() {
-  local value
-  value="$(apt-cache policy "$1" | awk '$1 == "Candidate:" {print $2; exit}')"
+  local value policy status
+  # Read all producer output. An early-exiting consumer can SIGPIPE apt-cache
+  # under pipefail and terminate setup before prerequisites are installed.
+  if policy="$(apt-cache policy "$1")"; then :; else
+    status=$?
+    die "APT candidate query failed for $1 (exit=${status})"
+  fi
+  value="$(awk '$1 == "Candidate:" && !found {value=$2; found=1} END {print value}' <<< "${policy}")"
   [[ -n "${value}" && "${value}" != '(none)' ]] || die "No APT candidate for $1; repositories were not changed"
   printf '%s\n' "${value}"
 }
 
 simulate() {
   local plan
+  log "Checking APT installation plan: $*"
   plan="$(apt-get -s --no-install-recommends install "$@")" || die 'APT simulation failed'
   # Optional tooling must not remove any installed package on a PVE node.
   if awk '$1 == "Remv" || $1 == "Purg" {found=1} END {exit !found}' <<< "${plan}"; then

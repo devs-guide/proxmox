@@ -55,9 +55,19 @@ elif name == 'systemd-detect-virt': out(env('CONTAINER','none') if '--container'
 elif name == 'dpkg-query':
     if 'binary:Package' in args[-1]:
         out(env('PACKAGE_ROWS','' if installed() else 'nvidia-smi\tinstalled\nlibnvidia-ml1\tinstalled'))
+    elif args[-1]=='dkms' and 'Status-Status' in args[-2]:
+        if (root/'dkms-missing').exists() and not (root/'dkms-package').exists(): sys.exit(1)
+        out('installed')
     else: out('3.2.0-1' if args[-1]=='nvtop' else ('' if installed() else '550.163.01-2'))
 elif name == 'apt-cache':
     out('  Candidate: '+ ('(none)' if env('MISSING_CANDIDATE') in (args[-1],'all') else '1.0-fixture'))
+    if env('POLICY_STREAM'):
+        import signal
+        signal.signal(signal.SIGPIPE,signal.SIG_DFL)
+        sys.stdout.flush()
+        for _ in range(256): sys.stdout.write('  version table data '+('x'*8192)+'\n')
+        sys.stdout.flush()
+    if env('POLICY_FAIL'): sys.exit(37)
 elif name == 'apt-get':
     if '-s' in args:
         out(env('REMOVE_PLAN' if 'purge' in args else 'APT_PLAN',''))
@@ -65,8 +75,14 @@ elif name == 'apt-get':
         if env('APT_FAIL') or ('purge' in args and env('REMOVE_FAIL')): sys.exit(12)
         if 'install' in args:
             put(root/('lib/modules/'+env('KERNEL','7.0.14-33-pve')+'/build/Makefile'),'# fixture kernel headers\n')
+            if 'dkms' in args and not env('SKIP_DKMS'):
+                shutil.copyfile(root/'bin/dkms.template',root/'bin/dkms')
+                (root/'bin/dkms').chmod(0o755)
+                put(root/'dkms-package','installed')
 elif name == 'modprobe':
-    if '--showconfig' in args: out(env('MODCONFIG'))
+    if '--showconfig' in args:
+        if env('MODCONFIG_FAIL'): sys.exit(37)
+        out(env('MODCONFIG'))
     elif env('MODPROBE_FAIL'): sys.exit(1)
     elif args==['nvidia']: load()
 elif name == 'modinfo':
@@ -145,6 +161,7 @@ class NvidiaRunnerTests(unittest.TestCase):
             path = self.bin / name
             path.write_text(STUB)
             path.chmod(0o755)
+        (self.bin / 'dkms.template').write_text(STUB)
         (self.root / 'etc').mkdir()
         (self.root / 'etc/os-release').write_text('ID=debian\nVERSION_CODENAME=trixie\n')
         self.env = dict(os.environ, PROXMOX_NVIDIA_ROOT=str(self.root),
@@ -189,6 +206,77 @@ class NvidiaRunnerTests(unittest.TestCase):
 
     def clear_commands(self):
         (self.root / 'commands').unlink(missing_ok=True)
+
+    def without_dkms(self):
+        # Remove the executable and exclude the runner image's entire PATH.
+        # Only explicitly selected basic utilities and external-command stubs
+        # remain, so a system DKMS cannot accidentally satisfy the test.
+        (self.bin / 'dkms').unlink()
+        (self.root / 'dkms-missing').write_text('absent')
+        utilities = self.root / 'utilities'
+        utilities.mkdir()
+        for name in ('bash', 'sh', 'python3', 'dirname', 'basename', 'cat', 'jq',
+                     'awk', 'grep', 'tr', 'install', 'mktemp', 'rm', 'cp', 'mv',
+                     'date', 'sha256sum'):
+            executable = shutil.which(name)
+            self.assertIsNotNone(executable, name)
+            (utilities / name).symlink_to(executable)
+        self.env['PATH'] = str(self.bin) + os.pathsep + str(utilities)
+
+    def test_fresh_host_installs_absent_dkms_and_resumes_after_reboot(self):
+        self.without_dkms()
+        self.gpu(device='0x1c30', driver='nouveau')
+        output = self.run_runner(streamed=True, LSMOD='nouveau 123 0')
+        self.assertIn('default setup will install dkms', output)
+        self.assertIn('DKMS and build prerequisites installed', output)
+        self.assertNotIn('Missing dkms', output)
+        self.assertTrue((self.bin / 'dkms').is_file())
+        self.assertEqual(self.state()['state'], 'reboot-required')
+        commands = self.commands()
+        install = next(i for i,c in enumerate(commands) if c[0]=='apt-get' and 'install' in c and '-s' not in c)
+        build = next(i for i,c in enumerate(commands) if c[0]=='make')
+        self.assertIn('dkms', commands[install])
+        self.assertLess(install, build)
+        self.gpu(device='0x1c30')
+        self.run_runner(streamed=True)
+        self.assertEqual(self.state()['state'], 'native-ready')
+
+    def test_fresh_host_read_only_modes_do_not_install_dkms(self):
+        self.without_dkms()
+        output = self.run_runner('--check', success=False)
+        self.assertIn('Missing dkms', output)
+        self.assertIn('exit=4 stage=verification', output)
+        self.assertIn('dkms', self.run_runner('--dry-run'))
+        self.assertFalse((self.bin / 'dkms').exists())
+        self.assertFalse(self.mutations())
+        self.assertFalse((self.root / 'var').exists())
+
+    def test_failed_or_incomplete_dkms_installation_is_explicit(self):
+        self.without_dkms()
+        self.gpu(driver='nouveau')
+        output = self.run_runner(success=False, APT_FAIL='1')
+        self.assertIn('exit=1 stage=prerequisites', output)
+        self.assertEqual(self.state()['stage'], 'prerequisites')
+        output = self.run_runner(success=False, SKIP_DKMS='1')
+        self.assertIn('dkms executable is still missing', output)
+        self.assertFalse((self.root / 'etc/modprobe.d/proxmox-nvidia-native.conf').exists())
+        self.assertFalse(any(c[0] in ('make','nvidia-installer','update-initramfs') for c in self.commands()))
+
+    def test_streaming_candidate_output_is_drained_and_query_failure_is_reported(self):
+        self.without_dkms()
+        output = self.run_runner('--dry-run', POLICY_STREAM='1')
+        self.assertIn('Matching header candidate found', output)
+        output = self.run_runner(success=False, POLICY_STREAM='1', POLICY_FAIL='1')
+        self.assertIn('APT candidate query failed', output)
+        self.assertIn('exit=37', output)
+        self.assertIn('exit=1 stage=header-lookup', output)
+        self.assertFalse(self.mutations())
+
+    def test_unexpected_exit_before_logging_reports_stage_and_status(self):
+        output = self.run_runner(success=False, MODCONFIG_FAIL='1')
+        self.assertIn('exit=37 stage=compatibility', output)
+        self.assertFalse((self.root / 'var').exists())
+        self.assertFalse(self.mutations())
 
     def test_native_install_and_idempotent_rerun(self):
         self.assertIn('result=native-ready', self.run_runner())
@@ -299,7 +387,8 @@ class NvidiaRunnerTests(unittest.TestCase):
         self.gpu(driver='nouveau')
         self.run_runner(success=False, CHECKSUM_FAIL='1')
         self.assertEqual(self.state()['stage'], 'download')
-        self.assertFalse(self.mutations())
+        self.assertTrue(any(c[0]=='apt-get' and 'dkms' in c for c in self.mutations()))
+        self.assertFalse(any(c[0] in ('make','nvidia-installer','update-initramfs') for c in self.commands()))
         self.clear_commands()
         self.run_runner(success=False, BUILD_FAIL='1')
         self.assertEqual(self.state()['stage'], 'build')

@@ -183,6 +183,7 @@ monitor.run() {
 
 packages.conflicts() {
   local package status plan name rest found
+  log 'Inspecting installed NVIDIA packages for reconciliation'
   CONFLICT_PACKAGES=()
   while IFS=$'\t' read -r package status; do
     [[ "${status}" == installed || "${status}" == config-files ]] || continue
@@ -192,6 +193,7 @@ packages.conflicts() {
     esac
   done < <(dpkg-query -W -f='${binary:Package}\t${db:Status-Status}\n')
   ((${#CONFLICT_PACKAGES[@]} > 0)) || return 0
+  log "Checking APT reconciliation plan: ${CONFLICT_PACKAGES[*]}"
   plan="$(apt-get -s purge "${CONFLICT_PACKAGES[@]}")" || die 'Cannot simulate conflicting NVIDIA package removal'
   while read -r status package rest; do
     [[ "${status}" == Remv || "${status}" == Purg ]] || continue
@@ -216,6 +218,7 @@ log.begin() {
 installer.extract() {
   local archive="${TMP_ROOT}/nvidia.run"
   STAGE=download
+  log "Downloading and verifying official NVIDIA ${DRIVER_VERSION}; evidence: ${RUN_LOG}"
   curl -fsSL "$(jq -r '.url' <<< "${SELECTED_RELEASE}")" -o "${archive}" || die 'Official NVIDIA installer download failed'
   [[ "$(checksum.file "${archive}")" == "$(jq -r '.sha256' <<< "${SELECTED_RELEASE}")" ]] || die 'NVIDIA installer checksum mismatch'
   STAGE=extraction
@@ -255,17 +258,26 @@ setup.run() {
   fi
   compatibility.select
   native.guard
-  if native.check; then
+  # A missing prerequisite is an installation task, not a driver-readiness
+  # failure. Do not invoke the DKMS-dependent check on a fresh host.
+  if command -v dkms >/dev/null 2>&1 && native.check; then
     log 'Selected NVIDIA stack is already ready; no driver replacement required'
     packages.install nvtop
     if ((DOCKER == 1)); then docker.configure; fi
     record; return
   fi
+  if ! command -v dkms >/dev/null 2>&1; then
+    log 'DKMS is not installed; default setup will install dkms with the build prerequisites'
+  fi
   STAGE=preflight
   loaded="$(cat "${SYSFS_ROOT}/module/nvidia/version" 2>/dev/null || true)"
   [[ -z "${loaded}" ]] || die "NVIDIA ${loaded} is already loaded but not ready for this plan; replacement requires a maintenance boot with NVIDIA unloaded. No driver was unloaded"
   if [[ "${TARGET}" == host ]]; then header="proxmox-headers-${KERNEL}"; else header="linux-headers-${KERNEL}"; fi
+  STAGE=header-lookup
+  log "Resolving matching running-kernel headers: ${header}"
   candidate "${header}" >/dev/null
+  log 'Matching header candidate found'
+  STAGE=package-planning
   packages.conflicts
   simulate nvtop "${header}" build-essential dkms pkg-config libglvnd-dev
   for bdf in "${HOST_GPUS[@]}"; do [[ "$(driver "${bdf}")" != nouveau ]] || nouveau=1; done
@@ -277,10 +289,15 @@ setup.run() {
     record; return
   fi
   log.begin
-  installer.extract
   STAGE=prerequisites
+  log "Installing prerequisites, including dkms and ${header}"
   packages.install nvtop "${header}" build-essential dkms pkg-config libglvnd-dev
+  command -v dkms >/dev/null 2>&1 || die 'APT completed but the dkms executable is still missing'
+  [[ "$(dpkg-query -W -f='${db:Status-Status}' dkms 2>/dev/null)" == installed ]] || die 'APT completed but the dkms package is not installed'
+  log 'DKMS and build prerequisites installed; continuing with the NVIDIA driver'
+  installer.extract
   STAGE=build
+  log "Compiling NVIDIA ${DRIVER_VERSION} ${MODULE_FLAVOR} modules for ${KERNEL}; log: ${RUN_LOG}/build.log"
   sources="${ROOT_PREFIX}/lib/modules/${KERNEL}/build"
   [[ -r "${sources}/Makefile" ]] || die "Missing usable headers in ${sources}"
   flavor_path=kernel

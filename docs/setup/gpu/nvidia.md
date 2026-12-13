@@ -53,8 +53,10 @@ attachments.
 1. `--dry-run` reports inventory, selected release/flavor, exact conflicting
    NVIDIA packages, required headers, and boot stages. It performs APT
    simulation, not a driver build, and writes no persistent state.
-2. Default setup verifies the archive checksum, installs build prerequisites,
-   and compiles the modules in private temporary storage against the running
+2. Default setup installs missing prerequisites, including DKMS and the matching
+   running-kernel headers. It verifies that both the DKMS package and executable
+   are available before continuing. It then verifies the archive checksum and
+   compiles the modules in private temporary storage against the running
    kernel. A build failure leaves Nouveau configuration unchanged.
 3. If Nouveau is loaded, setup writes its own Nouveau suppression file,
    updates the current kernel's initramfs, and reports `reboot-required`.
@@ -66,6 +68,10 @@ attachments.
 
 Reconciliation refuses any unrelated package removals and never runs a broad
 purge, autoremove, distribution upgrade, or repository trust-policy change.
+Missing DKMS on a fresh host is installed automatically by default setup; do
+not install it separately or use `--tools-only` to repair the driver. Package
+lookup and installation phases print progress, and unsuccessful exits include
+the stage and exit status even before persistent installation logs exist.
 Removing exact conflicting driver packages also removes their stale Debian
 module aliases. A missing header candidate, unsupported kernel build,
 unmanaged `.run` installation, foreign configuration, or unresolved NVIDIA
