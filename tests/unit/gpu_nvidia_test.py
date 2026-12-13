@@ -469,6 +469,23 @@ class NvidiaRunnerTests(unittest.TestCase):
         self.assertIn('pinned official', self.run_runner(success=False))
         self.assertFalse(self.mutations())
 
+    def test_shared_publication_path_policy(self):
+        helper = ROOT / 'actions/feature.refs.sh'
+        for ref, expected in [('setup/gpu/nvidia.native.sh', 'setup/gpu/nvidia.native.sh'),
+                              ('setup/gpu/nvidia.catalog.json', 'setup/gpu/nvidia.catalog.json'),
+                              ('cli/gpu/common.sh', 'cli/gpu/common.sh'),
+                              ('proxmox/helper/vm.gpu.yml', 'ansible/proxmox/helper/vm.gpu.yml'),
+                              ('ansible/debian/node.yml', 'ansible/debian/node.yml')]:
+            p = subprocess.run(['bash', '-c', 'source "$1"; feature.support.path "$2"',
+                                'bash', str(helper), ref], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stdout, expected + '\n')
+        for ref in ('../secret', '/etc/passwd', 'setup//gpu/file', 'setup/file with spaces',
+                    'setup/file\tname', 'setup/file\r\n', ''):
+            p = subprocess.run(['bash', '-c', 'source "$1"; feature.support.path "$2"',
+                                'bash', str(helper), ref], capture_output=True, text=True)
+            self.assertNotEqual(p.returncode, 0, ref)
+
     def guest(self):
         (self.bin / 'pveversion').unlink()
         self.env['FAKE_VM'] = 'kvm'

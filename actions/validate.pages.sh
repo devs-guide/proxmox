@@ -6,6 +6,7 @@ set -euo pipefail
 #   local: compare working tree against generated static/ artifacts.
 BASE_URL="${BASE_URL:-https://devs-guide.github.io/proxmox}"
 WORKDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${WORKDIR}/actions/feature.refs.sh"
 STATIC_DIR="${STATIC_DIR:-${WORKDIR}/static}"
 VALIDATE_PAGES_MODE="${VALIDATE_PAGES_MODE:-remote}"
 VALIDATE_PAGES_GRAPH_ONLY="${VALIDATE_PAGES_GRAPH_ONLY:-0}"
@@ -229,7 +230,8 @@ read.runner.array() {
 check_artifact_ref() {
   local runner_rel="$1"
   local feature_ref="$2"
-  local local_playbook="ansible/${feature_ref}"
+  local local_playbook
+  local_playbook="$(feature.support.path "${feature_ref}")" || { rc=1; return 1; }
   local remote_playbook="${local_playbook}"
   local tmp_playbook="${TMPDIR}/${remote_playbook}"
   local compare_hint=""
