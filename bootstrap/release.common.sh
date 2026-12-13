@@ -589,6 +589,9 @@ fetch.playbook() {
   elif [[ "${name}" == dell/* ]]; then
     url="${DELL_BASE_URL}/${name#dell/}"
     dest="${TMP_DIR}/dell/${name#dell/}"
+  elif [[ "${name}" == proxmox/* ]]; then
+    url="${PAGES_BASE_URL}/ansible/${name}"
+    dest="${TMP_DIR}/${name}"
   else
     url="${BASE_URL}/${name}"
     dest="${TMP_DIR}/${name}"

@@ -77,4 +77,5 @@ grep -Fq "bootstrap.final.summary" "${PVE9}" \
   || fail "PVE 9 runner does not emit the final summary"
 ok "streamed overrides and an unambiguous completion marker are present"
 
+bash "${ROOT}/tests/unit/bootstrap_playlist_test.sh"
 printf '[validate.bootstrap.policy] all bootstrap policy contracts passed\n'
