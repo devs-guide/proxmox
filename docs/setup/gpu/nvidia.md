@@ -1,8 +1,10 @@
 # NVIDIA driver on Proxmox VE 9
 
-This headless installer targets amd64 Proxmox VE 9 hosts with Pascal or Ampere
-GPUs. It installs NVIDIA's proprietary driver 580.196.11 with DKMS and installs
-`nvtop` from Debian. NVIDIA's installer supplies `nvidia-smi` and NVML.
+This headless installer targets amd64 Proxmox VE 9 hosts with NVIDIA Pascal,
+Volta, Turing, or Ampere GPUs supported by driver 580.196.11. It uses NVIDIA's
+proprietary driver with DKMS and installs `nvtop` from Debian. NVIDIA's installer
+supplies `nvidia-smi` and NVML.
+[NVIDIA supported products](https://download.nvidia.com/XFree86/Linux-x86_64/580.196.11/README/supportedchips.html)
 
 ## Before installing
 
@@ -33,8 +35,9 @@ configuration that explicitly loads the module.
 [NVIDIA Nouveau instructions](https://download.nvidia.com/XFree86/Linux-x86_64/580.196.11/README/commonproblems.html#interactionwiththenouveaudriver)
 
 Once the script reports that NVIDIA was installed, reboot manually and run
-`nvidia-smi` and `nvtop` on the Proxmox host. Confirm that both show the expected
-GPU. A rerun with a healthy driver installs `nvtop` if needed and skips the
+`nvidia-smi` and `nvtop` on the Proxmox host. Use any supported GPU for hardware
+acceptance. Record the generation tested and confirm that both tools show the
+same GPU. A rerun with a healthy driver installs `nvtop` if needed and skips the
 driver build. For an installation error, check `/var/log/nvidia-installer.log`.
 
 ## Optional VFIO preparation

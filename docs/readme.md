@@ -20,7 +20,7 @@ required on the Proxmox server.
 | 9.1.sh | PVE 9.x/Trixie setup, packages, and baseline hardening | Mutating | Publish from Pages |
 | 6.4.sh | Legacy PVE 6.4/Buster bootstrap | Mutating | Published |
 | setup.gpu.amd.sh | PVE 9 native AMDGPU repair, check, and blacklist | Mutating | Published |
-| setup/gpu/nvidia.sh | Proprietary NVIDIA driver and nvtop for Pascal and Ampere on PVE 9 | Mutating | Unreleased feature; hardware acceptance pending |
+| setup/gpu/nvidia.sh | Proprietary NVIDIA driver and nvtop for Pascal through Ampere on PVE 9 | Mutating | Unreleased feature; hardware acceptance pending |
 | setup/temperature.sh | GPU temperature dispatcher with bounded runtime resume | Transient | Published |
 | setup/temperature/gpu.sh | Direct GPU driver/hwmon temperature gate | Transient | Published |
 | setup/vm/gpu.sh | GPU inventory and reviewed passthrough workflow | Mixed | Publish with complete closure |
@@ -127,7 +127,7 @@ shells. Authenticate and configure Codex separately from each account.
 
 ## NVIDIA driver on Proxmox VE 9
 
-See the [NVIDIA install guide](setup/gpu/nvidia.md) for Pascal and Ampere.
+See the [NVIDIA install guide](setup/gpu/nvidia.md) for Pascal through Ampere.
 
 ## AMDGPU host setup
 

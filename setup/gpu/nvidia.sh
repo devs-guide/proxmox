@@ -20,8 +20,8 @@ log() { printf '[setup.gpu.nvidia] %s\n' "$*"; }
 die() { printf '[setup.gpu.nvidia][error] %s\n' "$*" >&2; exit 1; }
 
 has_host_gpu() {
-  local device driver
-  for device in /sys/bus/pci/devices/*; do
+  local pci_devices="$1" device driver
+  for device in "${pci_devices}"/*; do
     [[ -r "${device}/vendor" && "$(<"${device}/vendor")" == 0x10de ]] || continue
     case "$(<"${device}/class")" in
       0x03*|0x12*)
@@ -149,7 +149,7 @@ install_host() {
   mkdir -p -- "$(dirname -- "${passthrough_lock}")"
   exec 8>"${passthrough_lock}"
   flock -n 8 || die 'GPU passthrough preparation is already running'
-  has_host_gpu || die 'No host-owned NVIDIA GPU found'
+  has_host_gpu /sys/bus/pci/devices || die 'No host-owned NVIDIA GPU found'
 
   if driver_ready; then
     install_nvtop
@@ -233,4 +233,6 @@ main() {
   fi
 }
 
-main "$@"
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

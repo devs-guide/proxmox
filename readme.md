@@ -32,7 +32,7 @@ See the [ordered bootstrap and entrypoint guide](docs/readme.md).
 ## NVIDIA driver on Proxmox VE 9
 
 Read the [NVIDIA install guide](docs/setup/gpu/nvidia.md) before installing the
-proprietary driver and nvtop for a Pascal or Ampere GPU.
+proprietary driver and nvtop for a GPU from Pascal through Ampere.
 
 ~~~bash
 set -o pipefail
