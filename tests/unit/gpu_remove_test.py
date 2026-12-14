@@ -52,7 +52,7 @@ esac
 case " $* " in
   *" -s "*)
     printf '%s\\n' {shlex.quote(plan)}
-    if [ "${EXTRA_REMOVAL:-0}" = 1 ]; then
+    if [ "${{EXTRA_REMOVAL:-0}}" = 1 ]; then
       echo 'Purg proxmox-ve [9.1]'
     fi
     ;;
