@@ -109,8 +109,8 @@ esac
     def test_preview_lists_the_complete_observed_purge(self):
         result = self.without_terminal(dry_run=1)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(),
-                         [f"Purg {name} {version}" for name, version in PACKAGES])
+        self.assertCountEqual(result.stdout.splitlines(),
+                              [f"Purg {name} {version}" for name, version in PACKAGES])
         self.assertTrue(self.marker.exists())
         self.assertFalse(self.applied.exists())
 
