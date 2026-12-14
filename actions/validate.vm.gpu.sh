@@ -110,6 +110,9 @@ for confirmation in --yes --allow-host-display-loss; do
 done
 ok "streamed NVIDIA blacklist requires both passthrough confirmations"
 
+python3 "${ROOT}/tests/unit/gpu_remove_test.py"
+ok "NVIDIA cleanup previews the observed purge and requires terminal approval"
+
 for contract in \
   'inventory|preflight|prepare|verify|attach|detach|status|unprepare' \
   '--remove' \

@@ -2,6 +2,10 @@
 # Install the proprietary NVIDIA driver on a Proxmox host.
 set -euo pipefail
 
+FEATURE_SUPPORT_FILES=(
+  "setup/gpu/remove.sh"
+)
+
 FEATURE_RUNNER_FILES=(
   "setup/vm/gpu.sh"
 )
@@ -118,6 +122,35 @@ update_nvidia_initramfs() {
   [[ -z "${new_config}" ]] || rm -f -- "${new_config}"
 }
 
+cleanup_driver() (
+  local keep_version="$1" source="${BASH_SOURCE[0]:-}" helper=''
+  local ref="${FEATURE_SUPPORT_FILES[0]}"
+  if [[ -n "${source}" && -f "${source}" ]]; then
+    helper="$(dirname -- "${source}")/../../${ref}"
+  fi
+  if [[ ! -r "${helper}" ]]; then
+    WORK_DIR="$(mktemp -d)" || die 'Could not create the cleanup workspace'
+    trap 'rm -rf -- "${WORK_DIR}"' EXIT
+    helper="${WORK_DIR}/remove.sh"
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL "${PAGES_BASE_URL}/${ref}" -o "${helper}" || die 'Could not download NVIDIA cleanup tooling'
+    else
+      wget -qO "${helper}" "${PAGES_BASE_URL}/${ref}" || die 'Could not download NVIDIA cleanup tooling'
+    fi
+  fi
+  source "${helper}"
+  gpu_remove 0 '' "${keep_version}"
+)
+
+driver_installed() {
+  local kernel="$1" status
+  [[ "$(modinfo -k "${kernel}" -F version nvidia 2>/dev/null)" == "${DRIVER_VERSION}" &&
+    "$(modinfo -k "${kernel}" -F license nvidia 2>/dev/null)" == NVIDIA ]] || return 1
+  status="$(dkms status -m nvidia -v "${DRIVER_VERSION}" -k "${kernel}" 2>/dev/null)" || return 1
+  awk -F ', ' -v driver="nvidia/${DRIVER_VERSION}" -v kernel="${kernel}" \
+    '$1 == driver && $2 == kernel && $NF ~ /: installed$/ { found = 1 } END { exit !found }' <<< "${status}"
+}
+
 install_driver() {
   local kernel="$1"
 
@@ -135,13 +168,13 @@ install_driver() {
       --no-allow-installation-with-running-driver --no-rebuild-initramfs </dev/null
   ) ||
     die 'NVIDIA installation failed. See /var/log/nvidia-installer.log'
-  [[ "$(modinfo -k "${kernel}" -F version nvidia)" == "${DRIVER_VERSION}" ]] ||
-    die 'The installed kernel module differs from the selected release. See /var/log/nvidia-installer.log'
+  driver_installed "${kernel}" ||
+    die 'Could not verify the selected driver and DKMS registration. See /var/log/nvidia-installer.log'
 }
 
 install_host() {
   local kernel="$1"
-  local secure_boot package_status modprobe_config
+  local secure_boot modprobe_config keep_version=''
   local -a prerequisites
   local passthrough_state="${PROXMOX_GPU_STATE_ROOT:-/etc/ansible/proxmox/gpu-passthrough}"
   local passthrough_lock="${PROXMOX_GPU_LOCK_FILE:-${passthrough_state}/feature.lock}"
@@ -163,11 +196,10 @@ install_host() {
   fi
   check_nouveau_config
 
-  # Debian's packaged driver and its management libraries use nvidia-alternative.
-  package_status="$(dpkg-query -W -f='${db:Status-Status}' nvidia-alternative 2>/dev/null || true)"
-  case "${package_status}" in
-    installed|config-files) die "Remove the Debian NVIDIA packages through APT before using NVIDIA's installer. See ${GUIDE}" ;;
-  esac
+  if driver_installed "${kernel}"; then
+    keep_version="${DRIVER_VERSION}"
+  fi
+  cleanup_driver "${keep_version}"
 
   prerequisites=(ca-certificates curl build-essential dkms pkg-config "proxmox-headers-${kernel}")
   [[ ! -d /sys/firmware/efi ]] || prerequisites+=(mokutil)
@@ -188,7 +220,9 @@ install_host() {
     return
   fi
 
-  install_driver "${kernel}"
+  if ! driver_installed "${kernel}"; then
+    install_driver "${kernel}"
+  fi
   update_nvidia_initramfs "${kernel}"
   log "reboot-required: installed NVIDIA ${DRIVER_VERSION}. Reboot manually, then run nvidia-smi and nvtop."
 }

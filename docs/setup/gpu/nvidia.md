@@ -13,11 +13,19 @@ out-of-band console. The host needs access to its PVE package repositories for
 the running kernel's headers. On a UEFI system, this installer supports Secure
 Boot disabled.
 
-If the host has Debian NVIDIA packages left from a previous installation,
-remove those packages through interactive APT first. For a host with only
-`libnvidia-ml1:amd64`, `nvidia-alternative`, and `nvidia-smi` remaining, run
-`apt purge libnvidia-ml1:amd64 nvidia-alternative nvidia-smi`. Cancel if APT
-proposes removing unrelated packages.
+If an earlier driver conflicts with the runfile, host setup calls
+`setup/gpu/remove.sh` before installing prerequisites. The helper lists the
+planned removal and asks for confirmation on the terminal. Press Enter or
+answer `n` to cancel. For a separate preview, run
+`bash setup/gpu/remove.sh --dry-run` from the checkout as root.
+
+On Debian Trixie, removing `nvidia-installer-cleanup` can also require removing
+`glx-alternative-nvidia`, `glx-diversions`, and `nvidia-legacy-check`. The
+helper displays the complete proposed purge. Review the APT transaction
+against that list before approving it. The helper stops on unrelated removals
+or unclear ownership. For a verified prior runfile installation, it uses
+NVIDIA's recorded uninstaller. Use a maintenance boot with NVIDIA unloaded
+for cleanup.
 
 ## Install and verify
 
