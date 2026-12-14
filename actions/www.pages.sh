@@ -18,6 +18,7 @@ FEATURE_MANIFEST="actions/pages.features.txt"
 # --- Resolve repo root (script lives in ./actions/) ---
 PATH_TO[scripts]="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PATH_TO[root]="$(cd "${PATH_TO[scripts]}/.." && pwd)"
+source "${PATH_TO[scripts]}/feature.refs.sh"
 cd "${PATH_TO[root]}"
 
 
@@ -220,6 +221,8 @@ add.pkg.refs_to_shared_playbooks() {
   local playbook_ref
 
   for playbook_ref in ${PKGS[${pkg_key}]:-}; do
+    case "${playbook_ref}" in setup/*|cli/*) continue ;; esac
+    playbook_ref="${playbook_ref#ansible/}"
     out_refs["$(normalize.shared.playbook.ref "${playbook_ref}")"]=1
   done
 }
@@ -400,7 +403,7 @@ publish.manifest.features() {
 }
 
 publish.setup.features() {
-  local source destination policy key cli_ref cli_source cli_destination cli_mode
+  local source destination policy key cli_ref cli_source cli_destination cli_mode support_ref support_path support_mode
   local feature_index=0
 
   [[ -f "${FEATURE_MANIFEST}" ]] || {
@@ -458,6 +461,21 @@ publish.setup.features() {
       mkdir -p "$(dirname "${cli_destination}")"
       install -m "${cli_mode}" "${cli_source}" "${cli_destination}"
       log.info "[www.pages] installing cli/${cli_ref}"
+    done
+    load.runner.array_from_script "${PATH_TO[root]}/${source}" "FEATURE_SUPPORT_FILES" "${key}_support" "0"
+    for support_ref in ${PKGS[${key}_support]:-}; do
+      support_path="$(feature.support.path "${support_ref}")" || exit 1
+      # Ansible-relative support remains in the existing shared whitelist.
+      [[ "${support_path}" != ansible/* ]] || continue
+      [[ -f "${PATH_TO[root]}/${support_path}" ]] || {
+        log.error "[www.pages] ERROR[features]: missing support file ${support_path}"
+        exit 1
+      }
+      support_mode=0644
+      [[ "${support_path}" != *.sh ]] || support_mode=0755
+      mkdir -p "$(dirname "${PATH_TO[publish]}/${support_path}")"
+      install -m "${support_mode}" "${PATH_TO[root]}/${support_path}" "${PATH_TO[publish]}/${support_path}"
+      log.info "[www.pages] installing support ${support_path}"
     done
     feature_index=$((feature_index + 1))
   done < "${FEATURE_MANIFEST}"

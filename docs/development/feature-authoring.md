@@ -18,6 +18,13 @@ playbook and fixture playbook must include the same file. Add that include to
 the runner's `FEATURE_SUPPORT_FILES` array so streamed remote execution
 downloads it with the playbook and templates.
 
+`FEATURE_SUPPORT_FILES` accepts repository-relative `setup/`, `cli/`, and
+explicit `ansible/` paths. Existing `debian/` and `proxmox/` references remain
+relative to `ansible/`. Publication and drift validation use the shared
+`actions/feature.refs.sh` path policy; streamed runners must fetch the same
+declared paths. This supports native scripts and data catalogs without putting
+them under the Ansible namespace.
+
 ## Avoid layered regex parsing
 
 Regex text can be interpreted by YAML, Jinja, Python's regex engine, and a
