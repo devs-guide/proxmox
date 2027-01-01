@@ -19,6 +19,7 @@ on:
       - 'www/**'
       - 'actions/validate*.sh'
       - 'actions/pages.features.txt'
+      - 'actions/feature.refs.sh'
       - 'actions/www.pages.sh'
       - '.github/workflows/www.pages.yml'
       - '.github/workflows/www.pages.remote.yml'
@@ -38,6 +39,7 @@ on:
       - 'www/**'
       - 'actions/validate*.sh'
       - 'actions/pages.features.txt'
+      - 'actions/feature.refs.sh'
       - 'actions/www.pages.sh'
       - '.github/workflows/www.pages.yml'
       - '.github/workflows/www.pages.remote.yml'
@@ -162,7 +164,7 @@ jobs:
       - name: Install pinned validation dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y jq openssh-client rsync udev ufw util-linux
+          sudo apt-get install -y jq openssh-client openssh-server rsync udev ufw util-linux
           python -m pip install --disable-pip-version-check \
             'ansible-core==2.20.5' \
             'PyYAML==6.0.2' \

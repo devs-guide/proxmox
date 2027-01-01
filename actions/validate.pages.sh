@@ -6,6 +6,7 @@ set -euo pipefail
 #   local: compare working tree against generated static/ artifacts.
 BASE_URL="${BASE_URL:-https://devs-guide.github.io/proxmox}"
 WORKDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${WORKDIR}/actions/feature.refs.sh"
 STATIC_DIR="${STATIC_DIR:-${WORKDIR}/static}"
 VALIDATE_PAGES_MODE="${VALIDATE_PAGES_MODE:-remote}"
 VALIDATE_PAGES_GRAPH_ONLY="${VALIDATE_PAGES_GRAPH_ONLY:-0}"
@@ -229,7 +230,8 @@ read.runner.array() {
 check_artifact_ref() {
   local runner_rel="$1"
   local feature_ref="$2"
-  local local_playbook="ansible/${feature_ref}"
+  local local_playbook
+  local_playbook="$(feature.support.path "${feature_ref}")" || { rc=1; return 1; }
   local remote_playbook="${local_playbook}"
   local tmp_playbook="${TMPDIR}/${remote_playbook}"
   local compare_hint=""
@@ -426,6 +428,15 @@ check_feature_manifest() {
     if [[ "${policy}" == feature ]]; then
       check_setup_feature_refs "${source}"
       check_setup_cli_refs "${source}"
+      # Runner-to-runner dependencies retain structured public paths and
+      # must themselves be registered with their complete dependency graph.
+      read.runner.array "${WORKDIR}/${source}" "FEATURE_RUNNER_FILES" "0" || true
+      for runner_ref in "${RUNNER_ARRAY_REFS[@]}"; do
+        if ! awk -F '|' -v ref="${runner_ref}" '$1==ref && $2==ref && $3=="feature" {found=1} END {exit !found}' "${manifest}"; then
+          echo "[validate.pages][error] unregistered runner dependency: ${source} -> ${runner_ref}"
+          rc=1
+        fi
+      done
     elif [[ "${policy}" != plain ]]; then
       echo "[validate.pages][error] invalid dependency policy for ${source}: ${policy}"
       rc=1

@@ -29,6 +29,16 @@ wget -qO- https://devs-guide.github.io/proxmox/9.1.sh |
 
 See the [ordered bootstrap and entrypoint guide](docs/readme.md).
 
+## NVIDIA driver on Proxmox VE 9
+
+Read the [NVIDIA install guide](docs/setup/gpu/nvidia.md) before installing the
+proprietary driver and nvtop for a GPU from Pascal through Ampere.
+
+~~~bash
+set -o pipefail
+wget -qO- https://devs-guide.github.io/proxmox/setup/gpu/nvidia.sh | bash -s -- --host
+~~~
+
 ## AMDGPU Host Setup
 
 Stream the PVE 9 AMD runner directly from GitHub Pages. It repairs the stock

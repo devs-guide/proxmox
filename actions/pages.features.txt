@@ -14,6 +14,8 @@ setup/vm/restore.sh|setup/vm/restore.sh|feature
 setup/storage/zfs.sh|setup/storage/zfs.sh|feature
 setup/storage/zpool.config.sh|setup/storage/zpool.config.sh|feature
 setup/gpu.amd.sh|setup.gpu.amd.sh|plain
+setup/gpu/nvidia.sh|setup/gpu/nvidia.sh|feature
+docs/setup/gpu/nvidia.md|docs/setup/gpu/nvidia.md|plain
 setup/temperature.sh|setup/temperature.sh|plain
 setup/temperature/gpu.sh|setup/temperature/gpu.sh|feature
 setup/vm/gpu.sh|setup/vm/gpu.sh|feature

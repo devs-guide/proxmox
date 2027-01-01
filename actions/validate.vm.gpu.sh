@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUNNER="${ROOT}/setup/vm/gpu.sh"
+NVIDIA_RUNNER="${ROOT}/setup/gpu/nvidia.sh"
 COMMON="${ROOT}/cli/gpu/common.sh"
 PLATFORM="${ROOT}/cli/gpu/platform.sh"
 INVENTORY="${ROOT}/cli/gpu/inventory.sh"
@@ -99,6 +100,19 @@ if grep -En 'SETUP_VM_GPU_RUNNER|feature/vm/gpu.*branches' "${ROOT}/actions/www.
 fi
 ok "GPU runner, helpers, and playbooks use the generic publication graph"
 
+# These two invocations must stop in the streamed argument parser.
+for confirmation in --yes --allow-host-display-loss; do
+  if output="$(bash -s -- --host --blacklist "${confirmation}" < "${NVIDIA_RUNNER}" 2>&1)"; then
+    fail "NVIDIA blacklist accepted only ${confirmation}"
+  fi
+  [[ "${output}" == '[setup.gpu.nvidia][error] --blacklist requires --host --yes --allow-host-display-loss' ]] ||
+    fail "NVIDIA blacklist did not report missing confirmation: ${output}"
+done
+ok "streamed NVIDIA blacklist requires both passthrough confirmations"
+
+python3 "${ROOT}/tests/unit/gpu_remove_test.py"
+ok "NVIDIA cleanup previews the observed purge and requires terminal approval"
+
 for contract in \
   'inventory|preflight|prepare|verify|attach|detach|status|unprepare' \
   '--remove' \
@@ -154,6 +168,29 @@ make_device() {
   ln -s "../../../../drivers/${driver}" "${path}/driver"
   ln -s "../../../../bus/pci/devices/${bdf}" "${SYSFS_ROOT}/kernel/iommu_groups/${group}/devices/${bdf}"
 }
+
+# Exercise the native NVIDIA runner's own discovery with isolated PCI inventories.
+(
+  source "${NVIDIA_RUNNER}"
+
+  SYSFS_ROOT="${TMP_DIR}/nvidia-display"
+  mkdir -p "${SYSFS_ROOT}/kernel/iommu_groups/1/devices" "${SYSFS_ROOT}/drivers/nouveau"
+  make_device 0000:07:00.0 0x030000 0x10de 0x1234 1 nouveau
+  has_host_gpu "${SYSFS_ROOT}/bus/pci/devices" || fail "host-owned NVIDIA display device was not found"
+
+  SYSFS_ROOT="${TMP_DIR}/nvidia-compute"
+  mkdir -p "${SYSFS_ROOT}/kernel/iommu_groups/2/devices" "${SYSFS_ROOT}/drivers/nvidia"
+  make_device 0000:43:00.0 0x120000 0x10de 0xabcd 2 nvidia
+  has_host_gpu "${SYSFS_ROOT}/bus/pci/devices" || fail "host-owned NVIDIA compute device was not found"
+
+  SYSFS_ROOT="${TMP_DIR}/nvidia-vfio"
+  mkdir -p "${SYSFS_ROOT}/kernel/iommu_groups/3/devices" "${SYSFS_ROOT}/drivers/vfio-pci"
+  make_device 0000:07:00.0 0x030000 0x10de 0x1234 3 vfio-pci
+  if has_host_gpu "${SYSFS_ROOT}/bus/pci/devices"; then
+    fail "VFIO-bound NVIDIA device was counted as host-owned"
+  fi
+)
+ok "native NVIDIA discovery accepts display and compute devices and excludes VFIO ownership"
 
 # Selected AMD GPU uses two independently safe groups. A second identical AMD
 # card proves inventory and blacklist-collateral behavior remain address based.

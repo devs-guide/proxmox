@@ -23,6 +23,9 @@
   aliases or ambiguous host naming.
 - Validate feature branches with GitHub Actions. Do not substitute an
   unpinned local environment for the repository's pinned CI environment.
+- Never run validators, Bash fixtures, or acceptance tests on local macOS.
+  Use the pinned Linux GitHub Actions environment; do not request local
+  sandbox exceptions to make these tests run on macOS.
 - Feature commits may be published to the guarded Pages test channel after CI
   passes. Do not create or edit an official release or tag without explicit
   approval.

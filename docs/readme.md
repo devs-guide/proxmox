@@ -20,6 +20,7 @@ required on the Proxmox server.
 | 9.1.sh | PVE 9.x/Trixie setup, packages, and baseline hardening | Mutating | Publish from Pages |
 | 6.4.sh | Legacy PVE 6.4/Buster bootstrap | Mutating | Published |
 | setup.gpu.amd.sh | PVE 9 native AMDGPU repair, check, and blacklist | Mutating | Published |
+| setup/gpu/nvidia.sh | Proprietary NVIDIA driver and nvtop for Pascal through Ampere on PVE 9 | Mutating | Unreleased feature; hardware acceptance pending |
 | setup/temperature.sh | GPU temperature dispatcher with bounded runtime resume | Transient | Published |
 | setup/temperature/gpu.sh | Direct GPU driver/hwmon temperature gate | Transient | Published |
 | setup/vm/gpu.sh | GPU inventory and reviewed passthrough workflow | Mixed | Publish with complete closure |
@@ -111,8 +112,8 @@ optional post-install features and are not installed by the bootstrap playlist.
 ## Existing-host users, Node, and Codex
 
 On an existing native PVE 9/Trixie host, converge only the managed accounts,
-then install shared Node.js and Codex without changing network, SSH, firewall,
-bridge, VLAN, or routing configuration:
+then install shared Node.js and Codex. Account setup adds managed users to an
+existing SSH allowlist and validates the configuration before reloading SSH:
 
 ~~~bash
 wget -qO- https://devs-guide.github.io/proxmox/setup/pve/users.sh | bash
@@ -120,9 +121,28 @@ wget -qO- https://devs-guide.github.io/proxmox/setup/cli/node.sh | bash
 wget -qO- https://devs-guide.github.io/proxmox/setup/cli/codex.sh | bash
 ~~~
 
+To add named accounts on an existing server, run as root:
+
+~~~bash
+wget -qO- https://devs-guide.github.io/proxmox/setup/pve/users.sh |
+  bash -s -- --user gpt --user mango
+~~~
+
+With `--user`, only the requested accounts are managed. Missing accounts receive
+username-matching initial passwords, home directories, Bash shells, and sudo
+membership and access through the existing SSH allowlist. Existing passwords are
+preserved on reruns. Repeat `--user` for
+additional accounts. Add `preflight` before the flags to check account presence.
+The no-argument users command manages the four default accounts and resets their
+passwords to their usernames.
+
 Node and Codex are installed under `/usr/local/lib/nvm` with system command
 symlinks. The runners verify `root`, `app`, `agent`, and `proxmox` login
 shells. Authenticate and configure Codex separately from each account.
+
+## NVIDIA driver on Proxmox VE 9
+
+See the [NVIDIA install guide](setup/gpu/nvidia.md) for Pascal through Ampere.
 
 ## AMDGPU host setup
 
