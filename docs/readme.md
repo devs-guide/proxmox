@@ -112,8 +112,8 @@ optional post-install features and are not installed by the bootstrap playlist.
 ## Existing-host users, Node, and Codex
 
 On an existing native PVE 9/Trixie host, converge only the managed accounts,
-then install shared Node.js and Codex without changing network, SSH, firewall,
-bridge, VLAN, or routing configuration:
+then install shared Node.js and Codex. Account setup adds managed users to an
+existing SSH allowlist and validates the configuration before reloading SSH:
 
 ~~~bash
 wget -qO- https://devs-guide.github.io/proxmox/setup/pve/users.sh | bash
@@ -130,7 +130,8 @@ wget -qO- https://devs-guide.github.io/proxmox/setup/pve/users.sh |
 
 With `--user`, only the requested accounts are managed. Missing accounts receive
 username-matching initial passwords, home directories, Bash shells, and sudo
-membership. Existing passwords are preserved on reruns. Repeat `--user` for
+membership and access through the existing SSH allowlist. Existing passwords are
+preserved on reruns. Repeat `--user` for
 additional accounts. Add `preflight` before the flags to check account presence.
 The no-argument users command manages the four default accounts and resets their
 passwords to their usernames.

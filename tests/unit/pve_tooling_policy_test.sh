@@ -80,6 +80,7 @@ grep -Fq 'node_realpath=/root/' "${ROOT}/ansible/debian/node.yml"
 python3 - "${ROOT}" "${FIXTURE_DIR}" <<'PYUSERS'
 import json
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -127,6 +128,7 @@ play.write_text(json.dumps([dict(hosts="localhost", connection="local", become=T
                                 gather_facts=False, vars=production["vars"], tasks=[account_task])]))
 command = ["ansible-playbook", "-i", "localhost,", "-e", f"@{extra_vars}", str(play)]
 created = []
+ssh_pid = fixture / "sshd.pid"
 try:
     for name in names:
         assert subprocess.run(["getent", "passwd", name], capture_output=True).returncode == 2
@@ -146,15 +148,61 @@ try:
     subprocess.run(command, check=True, capture_output=True, text=True)
     after = [subprocess.check_output(["sudo", "getent", "shadow", name], text=True) for name in names]
     assert before == after, "Custom account passwords changed on rerun"
+
+    # Run the production SSH account tasks against an isolated daemon.
+    ssh_config = fixture / "sshd_config"
+    key = fixture / "ssh_host_ed25519_key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    ssh_config.write_text(f"HostKey {key}\nPidFile {ssh_pid}\nListenAddress 127.0.0.1\n"
+                          f"Port {port}\nUsePAM no\nPasswordAuthentication yes\n"
+                          "AllowUsers root agent proxmox operator@127.0.0.1\n")
+    askpass = fixture / "askpass"
+    askpass.write_text("#!/bin/sh\nprintf '%s\\n' changed-fixture-password\n")
+    askpass.chmod(0o755)
+    subprocess.run(["sudo", "mkdir", "-p", "/run/sshd"], check=True)
+    subprocess.run(["sudo", "/usr/sbin/sshd", "-f", str(ssh_config), "-E", str(fixture / "sshd.log")], check=True)
+    ssh_command = ["ssh", "-p", str(port), "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no",
+                   "-o", "UserKnownHostsFile=/dev/null", "-o", "PreferredAuthentications=password",
+                   "-o", "PubkeyAuthentication=no", "-o", "NumberOfPasswordPrompts=1"]
+    ssh_env = dict(os.environ, SSH_ASKPASS=str(askpass), SSH_ASKPASS_REQUIRE="force", DISPLAY=":0")
+    denied = subprocess.run(ssh_command + [f"{names[0]}@127.0.0.1", "id", "-un"], env=ssh_env,
+                            start_new_session=True, capture_output=True, text=True, timeout=15)
+    assert denied.returncode != 0, "Fixture must reproduce denied SSH login"
+    pve_play = yaml.safe_load((root / "ansible/proxmox/pve/users.yml").read_text())[2]
+    ssh_tasks = [task for task in pve_play["tasks"] if task["name"] in {
+        "Read effective SSH account access", "Collect existing SSH allowed accounts",
+        "Add managed accounts to the SSH allowlist"}]
+    ssh_play = fixture / "ssh-users.yml"
+    ssh_play.write_text(json.dumps([dict(hosts="localhost", connection="local", become=True,
+        gather_facts=False, vars=dict(ansible_python_interpreter="/usr/bin/python3",
+                                     pve_users_sshd_config_path=str(ssh_config)), tasks=ssh_tasks,
+        handlers=[dict(name="Reload SSH for managed users", **{"ansible.builtin.command": {
+            "argv": ["kill", "-HUP", ssh_pid.read_text().strip()]}})])]))
+    ssh_apply = ["ansible-playbook", "-i", "localhost,", "-e", f"@{extra_vars}", str(ssh_play)]
+    subprocess.run(ssh_apply, check=True, capture_output=True, text=True)
+    for name in names:
+        login = subprocess.run(ssh_command + [f"{name}@127.0.0.1", "id", "-un"], env=ssh_env,
+                               start_new_session=True, capture_output=True, text=True, timeout=15)
+        assert login.returncode == 0 and login.stdout.strip() == name, login.stderr
+    first_config = ssh_config.read_text()
+    generate("--user", names[0])
+    subprocess.run(ssh_apply, check=True, capture_output=True, text=True)
+    assert ssh_config.read_text() == first_config, "Subset rerun removed existing SSH access"
+    assert "operator@127.0.0.1" in first_config
 except subprocess.CalledProcessError as error:
     print(error.stdout or "", file=sys.stderr)
     print(error.stderr or "", file=sys.stderr)
     raise
 finally:
+    if ssh_pid.exists():
+        subprocess.run(["sudo", "kill", ssh_pid.read_text().strip()], capture_output=True)
     for name in created:
         subprocess.run(["sudo", "userdel", "--remove", name], capture_output=True)
 PYUSERS
 
-echo '[pve_tooling_policy_test][ok] custom users have initial credentials and preserve changed passwords on rerun'
+echo '[pve_tooling_policy_test][ok] custom users preserve passwords and can log in through the SSH allowlist'
 
 echo '[pve_tooling_policy_test][ok] PVE guards, account gates, and Node mode policy are enforced'

@@ -43,7 +43,7 @@ fi
 grep -Fq 'dependency:' "${ROOT}/bootstrap/release.common.sh"
 grep -Fq 'setup/cli/node.sh' "${ROOT}/bootstrap/release.common.sh"
 grep -Fq 'FEATURE_SUPPORT_FILES=("proxmox/pve/guard.yml" "debian/users.yml")' "${ROOT}/setup/pve/users.sh"
-if grep -Eiq 'network[.]yml|ssh[.]yml|firewall|vlan[.]yml|bridge[.]yml|route[.]yml' "${ROOT}/setup/pve/users.sh" "${ROOT}/ansible/proxmox/pve/users.yml"; then
+if grep -Eiq 'network[.]yml|firewall|vlan[.]yml|bridge[.]yml|route[.]yml' "${ROOT}/setup/pve/users.sh" "${ROOT}/ansible/proxmox/pve/users.yml"; then
   echo '[validate.pve.tooling][error] PVE users path references a forbidden network/access dependency'
   exit 1
 fi
