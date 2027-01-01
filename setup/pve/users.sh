@@ -2,6 +2,7 @@
 ## PVE 9 managed-account convergence.
 ##   wget -qO- https://devs-guide.github.io/proxmox/setup/pve/users.sh | bash
 ##   wget -qO- https://devs-guide.github.io/proxmox/setup/pve/users.sh | bash -s -- preflight
+##   wget -qO- https://devs-guide.github.io/proxmox/setup/pve/users.sh | bash -s -- --user gpt --user mango
 
 set -euo pipefail
 
@@ -19,11 +20,9 @@ FEATURE_PLAYBOOKS=("proxmox/pve/users.yml")
 FEATURE_SUPPORT_FILES=("proxmox/pve/guard.yml" "debian/users.yml")
 USERS_PLAYBOOK_PATH="${PLAYBOOK_ROOT}/${FEATURE_PLAYBOOKS[0]}"
 EXTRA_VARS_PATH="${TMP_DIR}/pve.users.extra-vars.yml"
-if [[ "${PROXMOX_RUNNER_SOURCE_ONLY:-0}" == 1 ]]; then
-  FEATURE_MODE="${PROXMOX_PVE_USERS_MODE:-apply}"
-else
-  FEATURE_MODE="${1:-${PROXMOX_PVE_USERS_MODE:-apply}}"
-fi
+FEATURE_MODE="${PROXMOX_PVE_USERS_MODE:-apply}"
+MANAGED_USERS=(root app agent proxmox)
+USER_PASSWORD_UPDATE=always
 FACTS_PATH="${PROXMOX_PVE_USERS_FACTS_PATH:-/etc/ansible/proxmox/facts/pve.users.yml}"
 PROXMOX_RUNTIME_CONTEXT="host"
 PVE_OS_RELEASE_PATH="${PROXMOX_TEST_OS_RELEASE_PATH:-/etc/os-release}"
@@ -43,6 +42,47 @@ source.release.common() {
   [[ -s "${COMMON_HELPER_PATH}" ]] || { log.error 'Downloaded release.common.sh is empty.'; exit 1; }
   # shellcheck source=/tmp/pve-feature-users/release.common.sh
   source "${COMMON_HELPER_PATH}"
+}
+
+parse.args() {
+  local name mode_seen=0
+  local -a requested_users=()
+  FEATURE_MODE="${PROXMOX_PVE_USERS_MODE:-apply}"
+  USER_PASSWORD_UPDATE=always
+  MANAGED_USERS=(root app agent proxmox)
+  while (($#)); do
+    case "$1" in
+      --user)
+        name="${2:-}"
+        [[ "${name}" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || {
+          log.error '--user requires a Linux username of 1–32 lowercase letters, digits, underscores or hyphens, starting with a letter or underscore.'
+          return 1
+        }
+        case " ${requested_users[*]} " in
+          *" ${name} "*) ;;
+          *) requested_users+=("${name}") ;;
+        esac
+        shift 2
+        ;;
+      preflight|apply)
+        ((mode_seen == 0)) || { log.error 'Choose one mode: preflight or apply.'; return 1; }
+        FEATURE_MODE="$1"
+        mode_seen=1
+        shift
+        ;;
+      -h|--help)
+        printf '%s\n' 'Usage: setup/pve/users.sh [preflight|apply] [--user NAME ...]' \
+          'Requested users receive username-matching initial passwords and sudo access.' \
+          'Without --user, manage root, app, agent, and proxmox.'
+        return 2
+        ;;
+      *) log.error "Unknown argument: $1"; return 1 ;;
+    esac
+  done
+  if ((${#requested_users[@]} > 0)); then
+    MANAGED_USERS=("${requested_users[@]}")
+    USER_PASSWORD_UPDATE=on_create
+  fi
 }
 
 require.valid.mode() {
@@ -93,33 +133,41 @@ prepare.feature.files() {
 
 write.extra.vars() {
   mkdir -p "${TMP_DIR}"
-  cat > "${EXTRA_VARS_PATH}" <<EOF
----
-ansible_python_interpreter_managed: "/usr/bin/python3"
-bootstrap_default_password_mode: "username"
-bootstrap_default_user_update_password: "always"
-bootstrap_default_nonroot_sudo: true
-bootstrap_managed_users_require_sudo: true
-bootstrap_passwordless_sudo: false
-user_defs:
-  - name: "root"
-  - name: "app"
-  - name: "agent"
-  - name: "proxmox"
-pve_users_runtime_facts_path: "${FACTS_PATH}"
-EOF
+  python3 - "${FACTS_PATH}" "${USER_PASSWORD_UPDATE}" "${MANAGED_USERS[@]}" > "${EXTRA_VARS_PATH}" <<'PYVARS'
+import json
+import sys
+
+json.dump({
+    "ansible_python_interpreter_managed": "/usr/bin/python3",
+    "bootstrap_default_password_mode": "username",
+    "bootstrap_default_user_update_password": sys.argv[2],
+    "bootstrap_default_nonroot_sudo": True,
+    "bootstrap_managed_users_require_sudo": True,
+    "bootstrap_passwordless_sudo": False,
+    "user_defs": [{"name": name} for name in sys.argv[3:]],
+    "pve_users_runtime_facts_path": sys.argv[1],
+}, sys.stdout, indent=2)
+print()
+PYVARS
 }
 
 run.preflight() {
   local user
   log 'PVE 9/Trixie host guard passed.'
-  for user in root app agent proxmox; do
+  for user in "${MANAGED_USERS[@]}"; do
     if getent passwd "${user}" >/dev/null 2>&1; then log "Account ${user}: present"; else log "Account ${user}: missing (will be created)"; fi
   done
   log "Facts path: ${FACTS_PATH}"
 }
 
 main() {
+  local status=0
+  parse.args "$@" || status=$?
+  case "${status}" in
+    0) ;;
+    2) return 0 ;;
+    *) return "${status}" ;;
+  esac
   require.valid.mode
   source.release.common
   require.root

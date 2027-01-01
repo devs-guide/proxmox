@@ -121,6 +121,20 @@ wget -qO- https://devs-guide.github.io/proxmox/setup/cli/node.sh | bash
 wget -qO- https://devs-guide.github.io/proxmox/setup/cli/codex.sh | bash
 ~~~
 
+To add named accounts on an existing server, run as root:
+
+~~~bash
+wget -qO- https://devs-guide.github.io/proxmox/setup/pve/users.sh |
+  bash -s -- --user gpt --user mango
+~~~
+
+With `--user`, only the requested accounts are managed. Missing accounts receive
+username-matching initial passwords, home directories, Bash shells, and sudo
+membership. Existing passwords are preserved on reruns. Repeat `--user` for
+additional accounts. Add `preflight` before the flags to check account presence.
+The no-argument users command manages the four default accounts and resets their
+passwords to their usernames.
+
 Node and Codex are installed under `/usr/local/lib/nvm` with system command
 symlinks. The runners verify `root`, `app`, `agent`, and `proxmox` login
 shells. Authenticate and configure Codex separately from each account.

@@ -76,4 +76,85 @@ grep -Fq 'node_runtime_ok=1' "${ROOT}/ansible/debian/node.yml"
 grep -Fq "node_install_policy == 'always'" "${ROOT}/ansible/debian/node.yml"
 grep -Fq 'node_realpath=/root/' "${ROOT}/ansible/debian/node.yml"
 
+# Exercise the users runner and its actual production account task on Linux CI.
+python3 - "${ROOT}" "${FIXTURE_DIR}" <<'PYUSERS'
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import yaml
+from passlib.hash import sha512_crypt
+
+root, fixture = map(Path, sys.argv[1:])
+runner = root / "setup/pve/users.sh"
+extra_vars = fixture / "users/pve.users.extra-vars.yml"
+env = dict(os.environ, PROXMOX_RUNNER_SOURCE_ONLY="1", TMP_DIR=str(extra_vars.parent))
+
+
+def generate(*args):
+    subprocess.run(["bash", "-c", 'source "$1"; shift; parse.args "$@"; require.valid.mode; write.extra.vars',
+                    "fixture", str(runner), *args], env=env, check=True, capture_output=True, text=True)
+    return json.loads(extra_vars.read_text())
+
+
+assert [user["name"] for user in generate()["user_defs"]] == ["root", "app", "agent", "proxmox"]
+assert generate()["bootstrap_default_user_update_password"] == "always"
+names = [f"pve-flag-gpt-{os.getpid()}", f"pve-flag-mango-{os.getpid()}"]
+values = generate("preflight", "--user", names[0], "--user", names[1], "--user", names[0])
+assert values["user_defs"] == [{"name": name} for name in names]
+assert values["bootstrap_default_user_update_password"] == "on_create"
+preflight = subprocess.run(
+    ["bash", "-c", 'source "$1"; shift; parse.args "$@"; run.preflight', "fixture", str(runner),
+     "preflight", "--user", names[0], "--user", names[1]],
+    env=env | {"PATH": f"{fixture}/bin:{env['PATH']}", "FAKE_USERS": names[0]},
+    check=True, capture_output=True, text=True)
+assert f"Account {names[0]}: present" in preflight.stderr
+assert f"Account {names[1]}: missing (will be created)" in preflight.stderr
+for args in (("--user",), ("--user", "bad:name"), ("--user", "bad name"),
+             ("--user", "-option"), ("--user", "a" * 33), ("--unknown",)):
+    result = subprocess.run(["bash", "-s", "--", *args], input=runner.read_text(),
+                            env=env | {"PROXMOX_RUNNER_SOURCE_ONLY": "0"}, capture_output=True, text=True)
+    assert result.returncode != 0, args
+    assert "[setup.pve.users][error]" in result.stderr, result.stderr
+
+production = yaml.safe_load((root / "ansible/debian/users.yml").read_text())[0]
+account_task = next(task for task in production["tasks"]
+                    if task.get("name") == "Ensure users exist with the configured credential policy")
+play = fixture / "custom-users.yml"
+play.write_text(json.dumps([dict(hosts="localhost", connection="local", become=True,
+                                gather_facts=False, vars=production["vars"], tasks=[account_task])]))
+command = ["ansible-playbook", "-i", "localhost,", "-e", f"@{extra_vars}", str(play)]
+created = []
+try:
+    for name in names:
+        assert subprocess.run(["getent", "passwd", name], capture_output=True).returncode == 2
+        created.append(name)
+    subprocess.run(command, check=True, capture_output=True, text=True)
+    for name in names:
+        account = subprocess.check_output(["getent", "passwd", name], text=True).strip().split(":")
+        assert account[-1] == "/bin/bash"
+        assert Path(account[-2]).is_dir()
+        assert "sudo" in subprocess.check_output(["id", "-nG", name], text=True).split()
+        password_hash = subprocess.check_output(["sudo", "getent", "shadow", name], text=True).split(":")[1]
+        assert sha512_crypt.verify(name, password_hash)
+    subprocess.run(["sudo", "chpasswd"], input="".join(f"{name}:changed-fixture-password\n" for name in names),
+                   text=True, check=True, capture_output=True)
+    before = [subprocess.check_output(["sudo", "getent", "shadow", name], text=True) for name in names]
+    generate("apply", "--user", names[0], "--user", names[1])
+    subprocess.run(command, check=True, capture_output=True, text=True)
+    after = [subprocess.check_output(["sudo", "getent", "shadow", name], text=True) for name in names]
+    assert before == after, "Custom account passwords changed on rerun"
+except subprocess.CalledProcessError as error:
+    print(error.stdout or "", file=sys.stderr)
+    print(error.stderr or "", file=sys.stderr)
+    raise
+finally:
+    for name in created:
+        subprocess.run(["sudo", "userdel", "--remove", name], capture_output=True)
+PYUSERS
+
+echo '[pve_tooling_policy_test][ok] custom users have initial credentials and preserve changed passwords on rerun'
+
 echo '[pve_tooling_policy_test][ok] PVE guards, account gates, and Node mode policy are enforced'
